@@ -91,7 +91,11 @@ export async function collectClaudeFile(store, { tool, path, fileId, offset, sta
     };
     if (tool === 'claude-code') {
       inserted += store.upsertClaudeEvent({ ...event, usage_quality: audit ? 1 : 2 }, msg.id);
-    } else inserted += store.insertEvent(event);
+    } else {
+      inserted += store.insertEvent(event);
+      // 网关用量日志可能已先为这条响应补记（它落盘晚了）：同一条响应只算一次
+      store.reclaimCcmrGatewayEvents(msg.id);
+    }
     latest = Math.max(latest, ts);
     const sentAt = typeof rec.requestRef === 'string' ? reqs.get(rec.requestRef) : undefined;
     if (sentAt !== undefined && ts > sentAt && ts - sentAt <= MAX_DURATION_MS) {

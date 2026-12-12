@@ -53,6 +53,20 @@ block3 tool_use   3594/47360/309   ← 唯一带真实输出的一行
 
 因此通用 `store.insertEvent` 的去重语义是**"输出更大的后来者补齐该行"**而非纯 `INSERT OR IGNORE`：无冲突时行为不变，且能扛住分片跨增量扫描轮次落到不同批次的情况。官方 Claude v3 使用专用 `upsertClaudeEvent`，先比较来源优先级，再比较同来源完整度。不采用"跳过 `stop_reason == null`"，是因为那会新增一条静默丢弃路径——某个源一旦不写该字段就整源归零，正是下面 dsh 踩过的坑。
 
+### ccmr 网关用量日志（补记没落盘的请求）
+
+transcript 只记录 Claude Code 最终落盘的响应。网关还可能收到已经消耗用量的中间响应，例如客户端在一次短回复后重试，只保存最后一次结果。判断一条请求是否已计入时，以网关返回的用量和响应标识核对，避免按内容或长度推测。
+
+ccmr ≥ 1.29.0 把每次上游尝试写进 `~/.ccmr/usage.jsonl`：条目 id、起止时间、路由名 / 上游 model_id / 上游回报名、`message_id`、会话、`outcome`、线上原样的 `usage`（含 `cache_read_input_tokens`）。只有计数、id 和时间，不含任何文本。`src/collectors/ccmrUsage.js` 读它并与 transcript 事件按 `message.id` 对账：
+
+- transcript 已有同 `message.id` 的事件 → 不重复计；
+- 没有 → 补记一条 `dedup_key = ccmr-gateway:<message.id>:<条目id>` 的事件。模型取上游回报名，会话取网关从 `metadata.user_id` 读到的 Claude Code 会话（当前版是 JSON 里的 `session_id`，旧版是 `_session_<uuid>`），没有会话归入占省会话 `ccmr-gateway`，项目为空；
+- 没拿到 `usage` 的尝试（被上游拒绝、连不上）无从计费，不计；`usage` 全 0 同理。
+
+距 `ts_end` 不足 10 秒（`SETTLE_MS`）的条目先不结算——Claude Code 在流结束后几十毫秒内写 transcript，等一等再看"落盘与否"。游标停在它之前，扫描器按结算时刻定时再读：文件此后可能不再变化，只靠文件监听会永远等不到。更迟的落盘由 `store.reclaimCcmrGatewayEvents` 处理——transcript 采集器每入库一条 ccmr 事件，就撤掉同 `message.id` 且比它早入库的补记，总量不变。
+
+日志是单文件根，不走目录枚举：按字节游标增量读，首行指纹存进游标状态。网关轮转日志（超过 64 MB 改名为 `usage.1.jsonl`）后首行必变，于是从头重读，已入库的条目按 id 幂等。坏行、未知版本、非 UUID 条目 id 跳过且不计解析错误；日志被删只清游标行，历史补记保留。
+
 ### Codex（坑最多）
 Codex 同时读取 `.jsonl`、`.jsonl.zst` 与 `.jsonl.zstd`。压缩日志按完整快照解压重扫，不能以压缩字节数作为 JSONL 游标；三种扩展及 `sessions`/`archived_sessions` 中同 stem 副本共用 session 与事件/工具调用去重键。多帧优先由系统 `zstd` 完整解压，单帧可回落 Node 内置解压；Node 22.13 等无内置 zstd 的运行时需可用的 `zstd` CLI。
 

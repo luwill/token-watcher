@@ -54,7 +54,7 @@ can see when the estimate drifts.
 | Tool | Data location | What you get |
 |---|---|---|
 | Claude Code (including local Cowork) | `~/.claude/projects` + Desktop Cowork logs | Per-message usage, cross-format dedup |
-| ccmr (claude-code-model-router) | `~/.claude-gateway/projects` | Same, with real model names behind the router |
+| ccmr (claude-code-model-router) | `~/.claude-gateway/projects` + `~/.ccmr/usage.jsonl` (ccmr ≥ 1.29.0) | Same, with real model names behind the router, plus requests the client never persisted (gateway journal, reconciled by `message.id`) |
 | Codex | `~/.codex/sessions` | Per-request tokens, **official quota % and resets** (5h / weekly), models incl. auto-review, tool calls |
 | ZCode | `~/.zcode/cli/db/db.sqlite` | Per-request details, tool calls, **GLM Coding Plan credit windows** (5h / weekly, official API) |
 | dsh (DeepSeek Harness) | `~/.dsh/sessions` | Per-request details (multi-frame zstd snapshots) |
@@ -161,6 +161,7 @@ your own data dir.
 
 - **Real-time**: FSEvents on every source dir → incremental parse → SSE push (<1s)
 - **Incremental collection**: byte cursors / sqlite watermarks / snapshot re-parse; dedup keys make rescans idempotent; collector versioning auto-backfills on logic upgrades
+- **Gateway reconciliation (ccmr ≥ 1.29.0)**: the router's per-request journal (`~/.ccmr/usage.jsonl`) is matched against Claude Code transcripts by `message.id`, so requests the client dropped, abandoned mid-stream or timed out on — billed upstream either way — are no longer missing. Older gateways: transcripts only.
 - **Dashboard**: metric cards, year-long GitHub-style heatmap (daily/weekly/cumulative), by-day/model/tool charts, live request feed
 - **Session drill-down**: click any day → sessions (peak-context estimate) → per-request token curve
 - **Model speed**: per-model request latency and output speed (median / P90 tok/s), derived from your own logs — no extra requests. Claude Code / ccmr are measured from `api-request` → response; Codex is approximated from the preceding event and marked ≈

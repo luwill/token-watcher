@@ -13,7 +13,7 @@
 | 工具 | 数据位置 | 能看到什么 |
 |---|---|---|
 | Claude Code（含本地 Cowork） | `~/.claude/projects` + Desktop Cowork 日志 | 逐消息真实用量、跨格式去重 |
-| ccmr（claude-code-model-router） | `~/.claude-gateway/projects` | 同上（国产模型隔离目录，真实模型名） |
+| ccmr（claude-code-model-router） | `~/.claude-gateway/projects` + `~/.ccmr/usage.jsonl`（ccmr ≥ 1.29.0） | 同上（国产模型隔离目录，真实模型名）；补上客户端没落盘的请求（网关逐请求日志，按 `message.id` 对账） |
 | Codex | `~/.codex/sessions`、`archived_sessions` | token 明细、**官方配额百分比与重置时间**（5 小时 / 每周窗口）、模型（含 auto-review 子代理）、工具调用 |
 | ZCode | `~/.zcode/cli/db/db.sqlite` | 逐请求明细（model_usage 表）、工具调用、**GLM Coding Plan 积分窗口**（5 小时 / 每周，官方端点） |
 | dsh（DeepSeek Harness） | `~/.dsh/sessions` | 逐请求明细（zstd 压缩会话） |
@@ -222,6 +222,7 @@ token-watcher extra-roots remove claude-code ~/mirror/home-pc/claude/projects
 
 - **实时**：FSEvents 监听各数据目录 → 增量解析 → SSE 推送，面板秒级刷新（实测 <1s）
 - **增量采集**：字节级游标 / sqlite 水位 / 快照重解析三种策略，二次扫描 0ms；dedup 键保证幂等；采集器版本号机制支持逻辑升级后自动全量回填
+- **网关对账（ccmr ≥ 1.29.0）**：读网关逐请求日志 `~/.ccmr/usage.jsonl`，与 transcript 按 `message.id` 对账，补上客户端没落盘、中途放弃或超时的请求（上游照常计费）。旧版网关只有 transcript。
 - **统计面板**：指标卡、近一年 GitHub 风格日历热力图（每日/每周/累计）、按天/模型/工具图表、最近请求实时流
 - **会话钻取**：点击趋势图任意一天 → 会话列表（峰值上下文估算）→ 单会话逐请求 token 曲线
 - **工具活动**：四源工具调用频次榜

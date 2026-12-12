@@ -1,8 +1,8 @@
 import { createReadStream } from 'node:fs';
 
 /**
- * 从字节偏移 offset 起逐行读取，onLine(line) 回调每行内容（不含换行符）。
- * 字节精确：offset 只推进到最后一个 '\n' 之后；正在写入的半行下次重读。
+ * 从字节偏移 offset 起逐行读取，onLine(line, endOffset) 回调每行内容（不含换行符）
+ * 与该行结束后（换行符之后）的字节偏移；offset 只推进到最后一个 '\n' 之后，正在写入的半行下次重读。
  * 跨 chunk 的 UTF-8 多字节字符安全（leftover 保持 Buffer）。
  * 返回 { newOffset }。
  */
@@ -23,7 +23,7 @@ export function readLinesFrom(path, offset, onLine) {
       let idx;
       try {
         while ((idx = buf.indexOf(0x0a, start)) !== -1) {
-          onLine(buf.subarray(start, idx).toString('utf8'));
+          onLine(buf.subarray(start, idx).toString('utf8'), pos + idx + 1);
           start = idx + 1;
         }
       } catch (err) {

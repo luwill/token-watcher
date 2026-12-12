@@ -119,10 +119,16 @@ function migrate(db, dbPath) {
   }
 }
 
+/**
+ * 补记事件键的尾段是网关日志的条目 id（crypto.randomUUID()）。message id 本身可含 ':'，
+ * 光比前缀会串到同前缀的别的消息，靠这一段把范围钉死在恰好一条上。
+ */
+const CCMR_ENTRY_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
 /** 采集器可能调用的全部写方法：stageWrites() 代理这些，其余（读）直通 */
 const STAGED_WRITES = ['insertEvent', 'insertDshEvent', 'insertToolCall', 'insertCredit',
   'saveQuota', 'dropStaleCodexRows', 'dropStaleDoubaoEvents', 'correctEventInput', 'upsertAntigravityEvent', 'upsertClaudeEvent',
-  'noteDuration', 'upsertHermesEvent'];
+  'noteDuration', 'upsertHermesEvent', 'reclaimCcmrGatewayEvents'];
 
 const HERMES_TOKEN_FIELDS = ['input_tokens', 'cached_input', 'cache_write', 'output_tokens', 'reasoning_tokens'];
 
@@ -178,6 +184,11 @@ export class Store {
       'INSERT OR IGNORE INTO credit_usage (ts, tool, amount, dedup_key) VALUES (?, ?, ?, ?)');
     this._correctEventInput = this.db.prepare(
       'UPDATE events SET input_tokens = ?, total_tokens = ? + output_tokens + reasoning_tokens WHERE dedup_key = ?');
+    // ccmr 网关日志对账（collectors/ccmrUsage.js）：按 message.id 定位 transcript 事件与补记事件。
+    // ';' 是 ':' 的下一个字符，充当前缀区间的开区间上界，dedup_key 唯一索引上一次定位即可
+    this._ccmrKeyRange = this.db.prepare(`SELECT id, dedup_key FROM events
+      WHERE tool = 'ccmr' AND dedup_key >= ? AND dedup_key < ?`);
+    this._deleteEventById = this.db.prepare('DELETE FROM events WHERE id = ?');
     this._updateAntigravity = this.db.prepare(`
       UPDATE events SET
         model = COALESCE(?, model), input_tokens = ?, cached_input = ?, cache_write = 0,
@@ -217,6 +228,38 @@ export class Store {
       dedupKey, e.output_tokens || 0
     );
     return 0; // 事件数不变，只是把已有行补全
+  }
+
+  /** transcript 里是否已有这条上游消息（ccmr 事件的键是 ccmr:<message.id>[:requestId]） */
+  hasCcmrMessage(messageId) {
+    const prefix = `ccmr:${messageId}:`;
+    return this._ccmrKeyRange.all(prefix, `ccmr:${messageId};`)
+      .some(row => row.dedup_key.startsWith(prefix));
+  }
+
+  /**
+   * transcript 里迟到的响应入库后，撤掉网关日志先一步为同一条消息补记的事件（collectors/ccmrUsage.js）。
+   * 只撤早于这条 transcript 事件入库的补记：更晚的补记属于同 message.id 的另一次请求，不是它。
+   * 返回撤掉的事件数。
+   */
+  reclaimCcmrGatewayEvents(messageId) {
+    const prefix = `ccmr:${messageId}:`;
+    const persisted = this._ccmrKeyRange.all(prefix, `ccmr:${messageId};`)
+      .filter(row => row.dedup_key.startsWith(prefix));
+    if (!persisted.length) return 0;
+    const first = Math.min(...persisted.map(row => row.id));
+    const gateway = `ccmr-gateway:${messageId}:`;
+    const stale = this._ccmrKeyRange.all(gateway, `ccmr-gateway:${messageId};`)
+      .filter(row => row.dedup_key.startsWith(gateway) &&
+        CCMR_ENTRY_ID.test(row.dedup_key.slice(gateway.length)) && row.id < first);
+    for (const row of stale) this._deleteEventById.run(row.id);
+    return stale.length;
+  }
+
+  /** ccmr 网关日志补记的事件数与 token（doctor / 健康信息用） */
+  ccmrGatewaySupplement() {
+    return this.db.prepare(`SELECT COUNT(*) n, COALESCE(SUM(total_tokens), 0) t FROM events
+      WHERE tool = 'ccmr' AND dedup_key >= 'ccmr-gateway:' AND dedup_key < 'ccmr-gateway;'`).get();
   }
 
   /**

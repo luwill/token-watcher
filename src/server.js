@@ -132,8 +132,12 @@ export function computeHealth(db, scannerStats, now = Date.now()) {
     else if (f.max_mtime && lastTs &&
              f.max_mtime > now - 30 * 60_000 &&
              f.max_mtime - lastTs > 30 * 60_000) status = 'stale';
+    // ccmr：网关用量日志补记了多少 transcript 没落盘、厂商照样计费的请求（健康条悬浮可见）
+    const gateway = tool === 'ccmr' ? db.prepare(`SELECT COUNT(*) n, COALESCE(SUM(total_tokens), 0) t FROM events
+      WHERE tool = 'ccmr' AND dedup_key >= 'ccmr-gateway:' AND dedup_key < 'ccmr-gateway;'`).get() : null;
     return {
       tool, status,
+      ...(gateway ? { gateway_supplement: gateway } : {}),
       events: ev.n,
       last_event_ts: lastTs,
       files: f.n,

@@ -64,6 +64,17 @@ export async function runDoctor(store, scannerStats, { log = console.log } = {})
     if (h.status === 'error') problems.push(`${h.tool} 解析失败`);
   }
 
+  // ccmr 的 transcript 只落盘 Claude Code 采纳的响应；网关用量日志把被放弃、超时和没落盘的请求补回来。
+  // 日志缺失不是错误（ccmr < 1.29.0 或网关还没重启），但统计只含落盘部分这件事必须看得见。
+  const usageLog = SOURCES.find(s => s.tool === 'ccmr')?.usageLog;
+  if (usageLog) {
+    const { n, t } = store.ccmrGatewaySupplement();
+    const tail = existsSync(usageLog)
+      ? `${usageLog}（累计补记 ${n} 条 / ${(t / 1e6).toFixed(1)}M tokens）`
+      : `${usageLog} 未找到——需 ccmr ≥ 1.29.0 并重启网关；此前只统计 transcript 落盘的请求`;
+    log(`  ${existsSync(usageLog) ? '✓' : '·'} ccmr 网关用量日志：${tail}`);
+  }
+
   // extra roots：多机合并的镜像目录要看得见——同步悄悄断了没人发现，统计会静默缺量
   log('扩展 root（多机合并镜像）');
   const extraPairs = Object.entries(EXTRA_ROOTS).flatMap(([t, roots]) => roots.map((r) => [t, r]));

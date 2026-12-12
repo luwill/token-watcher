@@ -1,10 +1,11 @@
 import { readdir, stat } from 'node:fs/promises';
-import { watch as watchCb, existsSync } from 'node:fs';
+import { watch as watchCb, existsSync, statSync } from 'node:fs';
 import path, { basename, dirname, join } from 'node:path';
 import { EventEmitter } from 'node:events';
 import { SOURCES } from './config.js';
 import { sourceDevice } from './devices.js';
 import { collectClaudeFile } from './collectors/claude.js';
+import { collectCcmrUsageFile } from './collectors/ccmrUsage.js';
 import { collectCodexFile } from './collectors/codex.js';
 import { collectZcodeDb } from './collectors/zcode.js';
 import { collectDshFile } from './collectors/dsh.js';
@@ -23,6 +24,11 @@ const COLLECTORS = {
   claude: async (store, args) => {
     const r = await collectClaudeFile(store, args);
     return { ...r, state: { ...(r.state ?? {}), _v: args.version } };
+  },
+  // 网关日志的 state 只记文件首行（轮转检测），与版本戳合并保存
+  ccmrUsage: async (store, args) => {
+    const r = await collectCcmrUsageFile(store, args);
+    return { ...r, state: { ...r.state, pending: r.settleAt > 0, _v: args.version } };
   },
   codex: collectCodexFile,
   zcode: collectZcodeDb,
@@ -44,6 +50,16 @@ const COLLECTORS = {
  * 整份双计；按消息 id 去重的源虽天然免疫，也没必要扫两遍——枚举阶段统一跳过。
  */
 const isSyncConflict = (name) => name.includes('.sync-conflict-') || / \(\d+\)\.[^.]+$/.test(name);
+
+// 网关用量日志排在 transcript 之后：同一轮里先入库落盘的响应，补记时才看得到它们
+function* scanSources() {
+  for (const source of SOURCES) {
+    yield source;
+    if (source.usageLog) {
+      yield { ...source, journal: true, roots: [source.usageLog], collector: 'ccmrUsage', version: 1, usageLog: undefined };
+    }
+  }
+}
 
 async function* walkByExt(root, match, descend) {
   let entries;
@@ -89,6 +105,9 @@ async function* enumerate(source) {
     // jsonl 源可声明 match 收窄文件名（antigravity 的 brain 下只认 transcript*.jsonl，
     // 其余 jsonl（如会话元数据）不产生文件行）
     const match = source.match || ((n) => n.endsWith('.jsonl'));
+    // root 也可以是单个文件（ccmr 网关用量日志）：不做目录遍历
+    const s = await stat(root).catch(() => null);
+    if (s?.isFile()) { yield [root, null]; continue; }
     for await (const p of walkByExt(root, match, source.descend)) yield [p, null];
   }
 }
@@ -112,10 +131,12 @@ async function liveRootsOf(source) {
 }
 
 export class Scanner extends EventEmitter {
-  constructor(store, { log = () => {} } = {}) {
+  constructor(store, { log = () => {}, now = Date.now } = {}) {
     super();
     this.store = store;
     this.log = log;
+    this.now = now; // 网关日志的结算窗口按它判断；测试注入
+    this._settleTimer = null;
     this.scanning = false;
     this.progress = 0; // 每处理一个文件 +1，卡死自检据此区分"慢"与"不动"
     this.stats = {}; // tool -> { files, parse_errors, last_error, last_scan_ms }
@@ -141,12 +162,12 @@ export class Scanner extends EventEmitter {
     }
     this.scanning = true;
     const t0 = Date.now();
-    let files = 0, inserted = 0, changed = false, codexTouched = false;
+    let files = 0, inserted = 0, changed = false, codexTouched = false, settleAt = 0;
 
     try {
-    for (const src of SOURCES) {
+    for (const src of scanSources()) {
       const st = this._stat(src.tool);
-      st.parse_errors = 0; // 每轮重置为"本轮错误数"
+      if (!src.journal) st.parse_errors = 0; // 同一 tool 的日志变体不清前面的计数
       st.last_scan_ms = Date.now();
       const liveRoots = await liveRootsOf(src);
       const seen = new Set();
@@ -169,7 +190,8 @@ export class Scanner extends EventEmitter {
         // 采集器版本落后 → 全量重扫补数据（dedup 幂等，仅一次性成本）
         const needFull = !prev || prev._v !== src.version;
         // mtime 跳过仅用于文件型源（sqlite 的 WAL 写入不改变主文件 mtime），且须版本一致
-        const unchanged = row && row.size === s.size && row.mtime_ms === s.mtimeMs;
+        const unchanged = row && row.size === s.size && row.mtime_ms === s.mtimeMs &&
+          !(src.journal && prev?.pending); // 网关日志没变但还有没到结算窗口的条目：到点要再读一次
         // Antigravity metadata 可能在最后一条 transcript 之后到位；pending 仍须重试。
         const retryPending = src.collector === 'antigravity' && prev?.pending?.length > 0;
         if (src.kind !== 'sqlite' && unchanged && !needFull && !retryPending) continue;
@@ -193,8 +215,11 @@ export class Scanner extends EventEmitter {
         try {
           r = await COLLECTORS[src.collector](staged.store, {
             tool: src.tool, path, fileId, offset, state, version: src.version,
+            now: this.now(),
           });
         } catch (err) { fail(err); continue; }
+        if (r.settleAt) settleAt = Math.min(settleAt, r.settleAt);
+
 
         this.store.db.exec('BEGIN');
         try {
@@ -212,7 +237,8 @@ export class Scanner extends EventEmitter {
           fail(err);
         }
       }
-      this._pruneMissingFiles(src.tool, seen, liveRoots);
+      // 网关日志是单文件源：文件不在就是没了，没有"挂载点暂不可用"一说，照常清游标行
+      this._pruneMissingFiles(src.tool, seen, src.journal ? src.roots : liveRoots);
     }
     } finally {
       // 必须无条件复位：留在 true 会让之后每一轮扫描都被"并发中"挡掉，面板从此停更
@@ -222,6 +248,7 @@ export class Scanner extends EventEmitter {
         this._scheduleScan(); // 走防抖：持续写入时不会变成背靠背的连续扫描
       }
     }
+    this._armSettle(settleAt);
     // 模型只会在 Codex 文件被重新解析后变得可知（自身记录或父会话）；没有 Codex 文件变化的轮次
     // 无事可补。每个实例首轮仍全量跑一次，兜住旧库与上次中断留下的空模型。
     if (codexTouched || !this._codexBackfilled) {
@@ -307,25 +334,43 @@ export class Scanner extends EventEmitter {
     }
   }
 
+  /** 网关日志里还有没到结算窗口的条目：到点自己再扫一轮，不等下一次文件变化（可能是最后一条请求） */
+  _armSettle(settleAt) {
+    clearTimeout(this._settleTimer);
+    this._settleTimer = null;
+    if (!(settleAt > 0) || this._stopped) return;
+    this._settleTimer = setTimeout(() => { this._settleTimer = null; this._scheduleScan(); },
+      Math.max(0, settleAt - this.now() + 250));
+    this._settleTimer.unref?.();
+  }
+
   /** FSEvents 监听 + 防抖 + 周期兜底扫描 */
   startWatching() {
     this._stopped = false;
-    for (const src of SOURCES) {
+    for (const src of scanSources()) {
       for (const root of src.roots) {
-        // sqlite 源：WAL 写入不改变主文件，必须监听父目录才能收到 -wal 变更事件
-        const watchDir = src.kind === 'sqlite' ? dirname(root) : root;
+        // sqlite 源：WAL 写入不改变主文件，必须监听父目录才能收到 -wal 变更事件。
+        // 单文件源（sqlite 库、ccmr 网关用量日志）同理监听父目录；日志所在的 ~/.ccmr 下
+        // 网关自己也逐请求写 gateway.log，所以只对日志本身的变更触发扫描。
+        const fileRoot = !!src.journal ||
+          (src.kind !== 'sqlite' && !!statSync(root, { throwIfNoEntry: false })?.isFile());
+        const watchDir = src.kind === 'sqlite' || fileRoot ? dirname(root) : root;
         // 目录不存在 = 用户没装这个工具，属正常情况，不该刷一行 watch failed 吓人
         if (!existsSync(watchDir)) continue;
         // watchRecursive=false 的源（如 hermes：父目录 ~/.hermes 含 venv/缓存/日志达数 GB）
         // 只监听父目录直接子项——其 -wal 文件本就是直接子项，无需递归整棵树（避免无关
         // FSEvent 触发全源扫描）。周期性兜底扫描仍覆盖它。
         const recursive = src.watchRecursive !== false;
+        const onChange = (_event, filename) => {
+          if (fileRoot && filename && basename(String(filename)) !== basename(root)) return;
+          this._scheduleScan();
+        };
         try {
-          const w = watchCb(watchDir, { recursive }, () => this._scheduleScan());
+          const w = watchCb(watchDir, { recursive }, onChange);
           this._watchers.push(w);
         } catch {
           try {
-            const w = watchCb(watchDir, () => this._scheduleScan());
+            const w = watchCb(watchDir, onChange);
             this._watchers.push(w);
           } catch (err) {
             this.log(`watch failed ${watchDir}: ${err.message}`);
@@ -351,6 +396,7 @@ export class Scanner extends EventEmitter {
     this._stopped = true;
     for (const w of this._watchers) w.close();
     if (this._intervalTimer) clearInterval(this._intervalTimer);
+    clearTimeout(this._settleTimer);
     if (this._debounceTimer) clearTimeout(this._debounceTimer);
   }
 }

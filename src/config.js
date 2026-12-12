@@ -66,6 +66,9 @@ export const SOURCES = [
     // v4: 测速——同 claude-code，回填 duration_ms
     version: 4,
     apiBilled: true, // 路由器用你自己的各厂商 API key，用量计入余额对账
+    // ccmr ≥ 1.29.0 的网关逐请求用量日志（src/collectors/ccmrUsage.js）。transcript 只落盘
+    // Claude Code 采纳的响应，厂商计费却含被放弃、超时和没落盘的请求——差额按 message.id 对账后从这里补。
+    usageLog: join(HOME, '.ccmr', 'usage.jsonl'),
   },
   {
     tool: 'codex',

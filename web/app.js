@@ -477,8 +477,11 @@ function renderHealth(health) {
   };
   const dot = { ok: 'var(--good-dot)', empty: '#55556a', stale: 'var(--warn)', error: 'var(--bad)' };
   const label = { ok: '', empty: ' 无数据', stale: ' 疑似停更', error: ' 解析错误' };
+  // ccmr 的总数含网关日志补记（transcript 没落盘、厂商照样计费的请求），悬浮时说明来源
+  const tip = (h) => (h.last_error || (h.last_event_ts ? '最近事件 ' + new Date(h.last_event_ts).toLocaleString('zh-CN') : '')) +
+    (h.gateway_supplement?.n ? ` · 含网关补记 ${h.gateway_supplement.n} 条（transcript 未落盘的请求）` : '');
   host.innerHTML = health.map(h =>
-    `<span class="h-chip" title="${esc(h.last_error || (h.last_event_ts ? '最近事件 ' + new Date(h.last_event_ts).toLocaleString('zh-CN') : ''))}">
+    `<span class="h-chip" title="${esc(tip(h))}">
       <i style="background:${dot[h.status] || '#55556a'}"></i>${esc(TOOL_LABEL[h.tool] || h.tool)}
       <b>${ago(h.last_event_ts)}</b><em class="${h.status === 'ok' ? '' : 'warn'}">${label[h.status] || ''}</em>
     </span>`).join('');

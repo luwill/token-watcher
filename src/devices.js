@@ -16,7 +16,9 @@ export function sourceDevice(path, { dataDir = DATA_DIR, sources = SOURCES, extr
     if (inside(file, resolve(dataDir, 'remote', folder))) return device;
   }
   if (Object.values(extraRoots).flat().some(root => inside(file, resolve(root)))) return 'unknown';
-  return sources.some(s => (s.roots || []).some(root => inside(file, resolve(root)))) ? 'local' : 'unknown';
+  return sources.some(s =>
+    (s.usageLog && inside(file, resolve(s.usageLog))) ||
+    (s.roots || []).some(root => inside(file, resolve(root)))) ? 'local' : 'unknown';
 }
 
 /** Read-only query scope. CTEs shadow only usage tables; account settings/quota remain global. */
