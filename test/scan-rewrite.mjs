@@ -4,7 +4,9 @@ import { join } from 'node:path';
 import zlib from 'node:zlib';
 import { SOURCES } from '../src/config.js';
 import { Scanner } from '../src/scanner.js';
-import { scanCursor } from '../src/scanCursor.js';
+import { open, stat } from 'node:fs/promises';
+import { mock } from 'node:test';
+import { scanCursor, saveCursorAnchor } from '../src/scanCursor.js';
 import { enumerate, liveRootsOf } from '../src/scanSources.js';
 import { Store } from '../src/store.js';
 
@@ -35,6 +37,31 @@ export async function testScanRewrite(ok) {
     const path = join(root, 'example.jsonl');
     SOURCES.splice(0, SOURCES.length, source('claude-code', path));
     write(path, claude('a'), 1);
+    {
+      // 模拟同一个文件的路径和打开句柄报告不同设备号，随后让文件在保存游标之前被替换。
+      const before = await stat(path);
+      const handle = await open(path, 'r');
+      const proto = Object.getPrototypeOf(handle);
+      await handle.close();
+      const original = proto.stat;
+      const mockStat = mock.method(proto, 'stat', async function (...args) {
+        const info = await original.call(this, ...args);
+        info.dev++;
+        return info;
+      });
+      const cursor = { newOffset: before.size, state: {} };
+      try {
+        await saveCursorAnchor(SOURCES[0], path, before, cursor);
+        ok('同一日志在路径和句柄报告不同设备号时仍可保存游标', !!cursor.state._cursor.digest);
+      } finally { mockStat.mock.restore(); }
+      const replacement = join(root, 'next.jsonl');
+      write(replacement, claude('a'), 1);
+      renameSync(replacement, path);
+      let rejected = false;
+      try { await saveCursorAnchor(SOURCES[0], path, before, cursor); }
+      catch (err) { rejected = err.message === 'JSONL file replaced during scan'; }
+      ok('保存游标前同路径被替换，即使长度和时间相同也须放弃写入', rejected);
+    }
     await scan();
     write(path, claude('b'), 2);
     ok('原地等长改写仍能读取新增消息', (await scan()).inserted === 1 && total('claude-code') === 28);

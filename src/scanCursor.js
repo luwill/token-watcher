@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { open } from 'node:fs/promises';
+import { open, stat as pathStat } from 'node:fs/promises';
 
 const WINDOW = 2048;
 const identity = s => `${s.dev}:${s.ino}`;
@@ -9,11 +9,6 @@ const identity = s => `${s.dev}:${s.ino}`;
 async function fingerprint(path, offset, stat) {
   const file = await open(path, 'r');
   try {
-    const current = await file.stat();
-    if (identity(current) !== identity(stat) || current.size < offset ||
-        (current.size <= stat.size && current.ctimeMs !== stat.ctimeMs)) {
-      throw new Error('JSONL file replaced during scan');
-    }
     const hash = createHash('sha256');
     const size = Math.min(offset, WINDOW * 2);
     const buf = Buffer.allocUnsafe(size);
@@ -25,6 +20,13 @@ async function fingerprint(path, offset, stat) {
     else {
       await read(0, WINDOW, 0);
       await read(WINDOW, WINDOW, offset - WINDOW);
+    }
+    // 枚举与校验都按路径取元数据。不同平台的句柄 stat 与路径 stat 可能给出不同的设备号。
+    // 放在读取之后检查，摘要计算期间同路径被替换也要放弃本轮写入。
+    const current = await pathStat(path);
+    if (identity(current) !== identity(stat) || current.size < offset ||
+        (current.size <= stat.size && current.ctimeMs !== stat.ctimeMs)) {
+      throw new Error('JSONL file replaced during scan');
     }
     return hash.update(buf).digest('hex');
   } finally { await file.close(); }
