@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/store.js';
 import { buildSummary } from '../src/server.js';
-import { aggregateCosts, loadPricing } from '../src/pricing.js';
+import { aggregateCosts, aggregateWindowCosts, loadPricing } from '../src/pricing.js';
+import { cachedHistory } from '../src/historyCache.js';
 
 const H = 3_600_000, D = 24 * H;
 const NOW = new Date(2026, 9, 20, 15, 0, 0).getTime(); // 本地 2026-10-20 15:00
@@ -81,7 +82,8 @@ export async function testHistoryCache(ok) {
       assert.equal(s.totals.all_time_events, store.db.prepare('SELECT COUNT(*) n FROM events').get().n);
       const todayStart = new Date(2026, 9, 20).getTime();
       assert.equal(s.totals.today_active_sessions,
-        store.db.prepare('SELECT COUNT(DISTINCT session_id) n FROM events WHERE ts >= ?').get(todayStart).n);
+        store.db.prepare(`SELECT COUNT(*) n FROM (SELECT tool, session_id FROM events
+          WHERE ts >= ? AND session_id IS NOT NULL AND session_id <> '' GROUP BY tool, session_id)`).get(todayStart).n);
     });
 
     await check('warm call reuses the cache and equals a cold recompute', async () => {
@@ -158,6 +160,23 @@ export async function testHistoryCache(ok) {
       historyQueries = 0;
       await same('next day', NOW + D);
       assert.ok(historyQueries > 0);
+    });
+    await check('近七天和本月分组与直查一致，换汇、同名空模型和截止时刻不串用', () => {
+      ev(store, days(2), { model: 'null' });
+      ev(store, NOW, { model: null });
+      for (const since of [new Date(2026, 9, 14).getTime(), new Date(2026, 9, 1).getTime()]) {
+        for (const opts of [{ rate: 6 }, { rate: 8 }, { until: NOW - H }]) {
+          const args = { ...opts, now: NOW };
+          assert.deepEqual(aggregateWindowCosts(store.db, since, args), aggregateCosts(store.db, since, args));
+        }
+      }
+    });
+    await check('缓存的窗口数量有上限，淘汰最早的窗口仍能按需重算', () => {
+      let calls = 0;
+      const read = n => cachedHistory(store.db, 'test-window:' + n, days(1), () => ++calls);
+      for (let i = 0; i < 100; i++) read(i);
+      assert.equal(read(99), 100);
+      assert.equal(read(0), 101);
     });
   } finally {
     store.close();

@@ -1,4 +1,4 @@
-import { readFile, writeFile, stat } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { netFetch } from './netGate.js';
 import { join } from 'node:path';
 import { DATA_DIR, isOffline } from './config.js';

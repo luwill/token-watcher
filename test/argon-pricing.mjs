@@ -5,9 +5,11 @@ import { aggregateCosts, computeCosts } from '../src/pricing.js';
 export async function testArgonPricing(ok) {
   const db = new DatabaseSync(':memory:');
   try {
-    db.exec('CREATE TABLE events (ts INTEGER, tool TEXT, model TEXT, input_tokens INTEGER, cached_input INTEGER, cache_write INTEGER, output_tokens INTEGER)');
+    db.exec(`CREATE TABLE events (ts INTEGER, tool TEXT, model TEXT, input_tokens INTEGER, cached_input INTEGER,
+      cache_write INTEGER, output_tokens INTEGER, cache_write_1h INTEGER DEFAULT 0, total_tokens INTEGER DEFAULT 0, dedup_key TEXT)`);
     const now = Date.UTC(2026, 9, 14, 1);
-    db.prepare('INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?)').run(now, 'antigravity', 'gemini-4-argon', 1e6, 1e6, 0, 1e6);
+    db.prepare(`INSERT INTO events (ts, tool, model, input_tokens, cached_input, cache_write, output_tokens)
+      VALUES (?, ?, ?, ?, ?, ?, ?)`).run(now, 'antigravity', 'gemini-4-argon', 1e6, 1e6, 0, 1e6);
     const intro = aggregateCosts(db, 0, { rate: 1, now });
     assert.equal(intro.cny, 12.1);
     assert.deepEqual(intro.unpriced, []);

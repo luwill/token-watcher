@@ -24,21 +24,26 @@ let onChange = null;
 export function setOnChange(fn) { onChange = fn; }
 
 function buildIndex(table) {
+  const idx = new Map();
   const byBare = new Map();
   const rank = (k) => {
     if (!k.includes('/')) return 0;
-    if (/^(openrouter|cloudflare|bedrock_mantle|us-gov)/.test(k)) return 3;
+    if (/^(openai|anthropic|xai|gemini|deepseek|zai|moonshot|minimax|dashscope|mistral)\//.test(k)) return 1;
+    if (/^(openrouter|cloudflare|bedrock_mantle|us-gov)/.test(k)) return 4;
     if (/^(azure|vertex_ai|azure_ai|bedrock)/.test(k)) return 2;
-    return 1; // xai/ deepseek/ moonshot/ zai/ anthropic/ openai/ 等直连厂商
+    return 3;
   };
   for (const [k, v] of Object.entries(table)) {
-    if (!v || typeof v !== 'object' || v.input_cost_per_token == null) continue;
+    if (!v || typeof v !== 'object' || (v.input_cost_per_token == null && v.output_cost_per_token == null)) continue;
+    idx.set(k, v);
     const bare = k.split('/').pop();
     const prev = byBare.get(bare);
-    if (!prev || rank(k) < prev.rank) byBare.set(bare, { rank: rank(k), key: k, v });
+    const priority = rank(k);
+    if (!prev || priority < prev.rank || (priority === prev.rank && k < prev.key)) {
+      byBare.set(bare, { rank: priority, key: k, v });
+    }
   }
-  const idx = new Map();
-  for (const [bare, { key, v }] of byBare) idx.set(bare, v);
+  for (const [bare, { v }] of byBare) idx.set(bare, v);
   return idx;
 }
 
@@ -61,29 +66,42 @@ export async function ensurePrices({ force = false } = {}) {
           const res = await netFetch(PRICES_URL, { signal: ac.signal });
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const text = await res.text();
-          await writeFile(CACHE_PATH, text).catch(() => {});
           index = buildIndex(JSON.parse(text));
+          await writeFile(CACHE_PATH, text).catch(() => {});
         } finally { clearTimeout(t); }
       } else {
         index = buildIndex(JSON.parse(await readFile(CACHE_PATH, 'utf8')));
       }
       onChange?.();
-    } catch { /* 网络失败：保留缓存/空表，费用列 unpriced */ }
+    } catch {
+      if (!index && !isOffline()) {
+        try {
+          index = buildIndex(JSON.parse(await readFile(CACHE_PATH, 'utf8')));
+          onChange?.();
+        } catch { /* 无可用缓存，费用列 unpriced */ }
+      }
+    }
     finally { loading = null; }
     return index;
   })();
   return loading;
 }
 
-/** 每百万 token 单价（USD）：{input, cacheRead, cacheWrite, output}；未命中返回 null */
-export function lookupPrice(model) {
+/** 每百万 token 单价（USD）。缺少分项返回 null；显式 0 才是免费。 */
+export function lookupPrice(model, { longContext = false } = {}) {
   if (!index || !model) return null;
-  const v = index.get(MANUAL_ALIASES[model] ?? model);
+  const v = index.get(model) ?? index.get(MANUAL_ALIASES[model]);
   if (!v) return null;
+  const tier = longContext && /(^|\/)gpt-/.test(model) ? '_above_272k_tokens' : '';
+  const price = field => {
+    const n = v[field + tier] ?? v[field];
+    return Number.isFinite(n) && n >= 0 ? n * 1e6 : null;
+  };
   return {
-    input: (v.input_cost_per_token || 0) * 1e6,
-    cacheRead: (v.cache_read_input_token_cost || 0) * 1e6,
-    cacheWrite: (v.cache_creation_input_token_cost || 0) * 1e6,
-    output: (v.output_cost_per_token || 0) * 1e6,
+    input: price('input_cost_per_token'),
+    cacheRead: price('cache_read_input_token_cost'),
+    cacheWrite: price('cache_creation_input_token_cost'),
+    cacheWrite1h: price('cache_creation_input_token_cost_above_1hr'),
+    output: price('output_cost_per_token'),
   };
 }

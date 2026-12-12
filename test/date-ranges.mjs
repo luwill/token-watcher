@@ -35,11 +35,41 @@ export async function testDateRanges(ok) {
       await check(`${tz} ${current.slice(0, 10)}：含今天的自然日边界（含夏令时切换）`, () => {
         const script = `
           import assert from 'node:assert/strict';
-          import { localRangeStart } from ${JSON.stringify(new URL('../src/timeRange.js', import.meta.url).href)};
+          import { DatabaseSync } from 'node:sqlite';
+          import { buildSessions } from ${JSON.stringify(new URL('../src/sessions.js', import.meta.url).href)};
+          import { buildWrapped } from ${JSON.stringify(new URL('../src/wrapped.js', import.meta.url).href)};
+          import { localDaySql, localDayStart, dayBounds, localRangeStart } from ${JSON.stringify(new URL('../src/timeRange.js', import.meta.url).href)};
           const now = Date.parse(${JSON.stringify(current)});
           assert.equal(localRangeStart(7, now), Date.parse(${JSON.stringify(week)}));
           assert.equal(localRangeStart(30, now), Date.parse(${JSON.stringify(month)}));
           assert.equal(localRangeStart(0, now), 0);
+          assert.deepEqual(dayBounds('2026-02-30'), [0, 0]);
+          const db = new DatabaseSync(':memory:');
+          const query = db.prepare('SELECT ' + localDaySql(db) +
+            " AS day, date(ts/1000,'unixepoch','localtime') AS expected FROM (SELECT ? AS ts)");
+          for (let i = -7; i <= 0; i++) {
+            const start = localDayStart(now, i);
+            const end = localDayStart(now, i + 1);
+            for (const ts of [start - 1, start, start + 1, start + 3 * 3600000, end - 1, end, start]) {
+              const { day, expected } = query.get(ts);
+              assert.equal(day, expected);
+              if (ts >= start && ts < end) assert.deepEqual(dayBounds(day), [start, end]);
+            }
+          }
+          db.exec('CREATE TABLE events(ts INTEGER, tool, model, session_id, project, total_tokens INTEGER)');
+          const add = db.prepare("INSERT INTO events VALUES (?, 'test', 'sample', ?, NULL, ?)");
+          for (let i = -7; i <= 0; i++) add.run(localDayStart(now, i), 'spanning', i + 8);
+          const day = query.get(now).day;
+          add.run(now, 'single', 100);
+          add.run(new Date(2026, 0, 1).getTime() - 1, 'before', 1000);
+          add.run(new Date(2027, 0, 1).getTime(), 'after', 1000);
+          const year = buildWrapped(db, 2026);
+          assert.equal(year.total_tokens, 136);
+          assert.deepEqual(year.busiest_day, { day, tokens: 108 });
+          assert.equal(year.longest_streak_days, 8);
+          assert.deepEqual(buildSessions(db, { day }).map(r => r.total), [100, 8]);
+          assert.deepEqual(buildSessions(db, { from: day, to: day }).map(r => r.total), [100]);
+          db.close();
         `;
         const result = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
           env: { ...process.env, TZ: tz }, encoding: 'utf8', timeout: 10000,

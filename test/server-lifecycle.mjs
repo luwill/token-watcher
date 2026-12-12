@@ -28,6 +28,13 @@ async function healthCases(ok) {
     ok('无文件无错误仍是 empty', h({}).status === 'empty');
     st.insertEvent({ ts: Date.now(), tool: 'claude-code', total_tokens: 5, dedup_key: 'h1' });
     ok('有事件且有错误仍是 error', h({ 'claude-code': { parse_errors: 2 } }).status === 'error');
+    const state = stats => h({ 'claude-code': stats }).status;
+    ok('缺根、不可读、解析失败依次区分，恢复后重新显示正常',
+      state({ roots_missing: 1, roots_found: 0 }) === 'missing' &&
+      state({ roots_found: 1, roots_missing: 1 }) === 'ok' &&
+      state({ read_errors: 1, roots_missing: 1 }) === 'unavailable' &&
+      state({ read_errors: 1, parse_errors: 1 }) === 'error' &&
+      state({ read_errors: 0 }) === 'ok');
   } finally { st.close(); rmSync(dir, { recursive: true, force: true }); }
 }
 
@@ -59,6 +66,15 @@ async function lifecycleCases(ok) {
     server = await startServer({ store: st, scanner, port: 0, ...pollers });
     ok('成功后每个轮询器恰好启动一次', Object.values(starts).every(n => n === 1), JSON.stringify(starts));
     ok('成功后 update 监听恰好一份', scanner.listenerCount('update') === 2, String(scanner.listenerCount('update')));
+    ok('诊断状态变化只通知面板', scanner.listenerCount('health') === 1);
+    const summary = () => fetch(`http://127.0.0.1:${server.address().port}/api/summary`).then(r => r.json());
+    pollers.zcodePoller.status = () => ({ error: 'synthetic-private-detail' });
+    const problem = await summary();
+    ok('配额轮询异常只显示固定提示，错误原文不进入面板',
+      problem.health.find(r => r.tool === 'zcode').poll_error === '配额刷新失败' &&
+      !JSON.stringify(problem).includes('synthetic-private-detail'));
+    pollers.zcodePoller.status = () => null;
+    ok('轮询恢复后提示消失', !(await summary()).health.find(r => r.tool === 'zcode').poll_error);
     const hourly = timers.filter(ms => ms === 3600_000).length;
     ok('榜单上报定时器只排一份', hourly === 1, JSON.stringify(timers));
   } finally {

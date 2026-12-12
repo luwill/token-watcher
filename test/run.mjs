@@ -346,10 +346,12 @@ console.log('\n[2c] 后端健壮性');
   const rtmp = mkdtempSync(join(tmpdir(), 'tokenmeter-recon-'));
   const rdb = new DatabaseSync(join(rtmp, 'r.db'));
   rdb.exec(`CREATE TABLE events (ts INTEGER, tool TEXT, model TEXT, input_tokens INTEGER,
-    cached_input INTEGER, cache_write INTEGER, output_tokens INTEGER, total_tokens INTEGER);
+    cached_input INTEGER, cache_write INTEGER, output_tokens INTEGER, total_tokens INTEGER,
+    cache_write_1h INTEGER DEFAULT 0, dedup_key TEXT);
     CREATE TABLE balance_history (ts INTEGER, provider TEXT, balance REAL);`);
   const t = Date.now();
-  rdb.prepare('INSERT INTO events VALUES (?,?,?,?,?,?,?,?)')
+  rdb.prepare(`INSERT INTO events (ts, tool, model, input_tokens, cached_input, cache_write, output_tokens, total_tokens)
+    VALUES (?,?,?,?,?,?,?,?)`)
     .run(t - 3_600_000, 'ccmr', 'deepseek-v4.1-flash', 1_000_000, 2_000_000, 0, 100_000, 3_100_000);
   rdb.prepare('INSERT INTO balance_history VALUES (?,?,?)').run(t - 7_200_000, 'deepseek', 130);
   rdb.prepare('INSERT INTO balance_history VALUES (?,?,?)').run(t - 60_000, 'deepseek', 127);
@@ -891,8 +893,10 @@ const cli = (args) => spawnSync(process.execPath, ['--disable-warning=Experiment
       Math.abs((gpt?.api_cny ?? -1) - 0.0026) < 1e-6 && gpt?.paid_cny === 1 && gpt?.models === 'gpt',
       JSON.stringify(gpt));
     const gl = rr?.entries?.find(e => e.name === 'GLM Plan');
-    ok('模型过滤命中未配价模型时如实为 0（glm-5.3 不在测试定价表）',
-      gl?.api_cny === 0 && gl?.paid_cny === 20, JSON.stringify(gl));
+    // 100 新输入 × 8 + 700 缓存读 × 2 + 60 输出 × 28 = 3880 微元。
+    ok('GLM Plan 未自定义价格时按国内标准价计算，比例保留四舍五入前的金额',
+      gl?.api_cny === 0.0039 && gl.paid_cny === 20 && Math.abs(gl.ratio - 0.00388 / 20) < 1e-12 &&
+      gl.unpriced_tokens === 0, JSON.stringify(gl));
     const qw = rr?.entries?.find(e => e.name === 'Qwen');
     ok('模型过滤的排除性：ccmr 有花费但 qwen 前缀条目为 0',
       qw?.api_cny === 0, JSON.stringify(qw));
@@ -1380,6 +1384,9 @@ console.log('\n[6] DeepSeek 峰谷价');
     ['2026-09-18T07:00:00Z', true,  '周五在峰时窗口内'],
     ['2026-09-19T02:00:00Z', false, '周六即便在窗口时刻也是谷时'],
     ['2026-09-20T07:00:00Z', false, '周日即便在窗口时刻也是谷时'],
+    ['2026-10-01T02:00:00Z', false, '国庆节工作日为谷时'],
+    ['2026-10-08T02:00:00Z', true, '假期结束后恢复峰时'],
+    ['2027-02-09T07:00:00Z', false, '春节假期全天谷时'],
   ];
   for (const [iso, want, why] of cases) {
     ok(`${iso} ${want ? '峰' : '谷'}时（${why}）`, isPeak(iso) === want);
@@ -2167,6 +2174,7 @@ await (await import('./opencode-memory.mjs')).testOpencodeMemory(ok);
 await (await import('./source-columns.mjs')).testSourceColumns(ok, PROC_HOME);
 await (await import('./sqlite-cursors.mjs')).testSqliteCursors(ok, PROC_HOME);
 await (await import('./scan-rewrite.mjs')).testScanRewrite(ok);
+await (await import('./summary-consistency.mjs')).testSummaryConsistency(ok);
 await (await import('./source-health.mjs')).testSourceHealth(ok, PROC_HOME);
 await (await import('./scan-complexity.mjs')).testScanComplexity(ok);
 await (await import('./history-cache.mjs')).testHistoryCache(ok);
@@ -2176,6 +2184,7 @@ await (await import('./devices.mjs')).testDevices(ok);
 await import('./device-pure.mjs');
 await import('./windows-usage.mjs');
 await import('./windows-sync.mjs');
+await (await import('./usage-accuracy.mjs')).testUsageAccuracy(ok, PROC_HOME);
 
 /* ---------- 清理 ---------- */
 rmSync(HOME, { recursive: true, force: true });

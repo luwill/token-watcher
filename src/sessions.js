@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { open } from 'node:fs/promises';
 import { promisify } from 'node:util';
+import { dayBounds } from './timeRange.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -15,25 +16,28 @@ const execFileAsync = promisify(execFile);
  *   - 只读 git log，fail-soft：非 git 目录 / git 缺失一律 commits=null。
  */
 
-export function buildSessions(db, { day = null, from = null, to = null } = {}) {
+export function buildSessions(db, { day = null, from = null, to = null, tool = '', limit = 500 } = {}) {
   const SELECT = `
       SELECT session_id, tool, MIN(ts) first_ts, MAX(ts) last_ts, COUNT(*) calls,
              SUM(total_tokens) total, MAX(total_tokens) peak, MAX(project) project,
              GROUP_CONCAT(DISTINCT model) models
       FROM events`;
+  const filters = [], args = [];
+  let having = '';
+  if (tool) { filters.push('tool = ?'); args.push(tool); }
   if (day) {
-    return db.prepare(`${SELECT}
-      WHERE date(ts/1000, 'unixepoch', 'localtime') = ?
-      GROUP BY session_id ORDER BY total DESC LIMIT 500`).all(day);
+    filters.push('ts >= ? AND ts < ?');
+    args.push(...dayBounds(day));
+  } else if (from && to) {
+    // 区间仍只包含完整落在范围内的会话，不能先按日期裁掉跨界事件。
+    const [start, firstEnd] = dayBounds(from), [lastStart, end] = dayBounds(to);
+    if (start >= firstEnd || lastStart >= end || start >= end) return [];
+    having = 'HAVING MIN(ts) >= ? AND MAX(ts) < ?';
+    args.push(start, end);
   }
-  if (from && to) {
-    // 区间按"会话首末事件的本地日"裁剪（与会话钻取的 localtime 口径一致）
-    return db.prepare(`SELECT * FROM (${SELECT} GROUP BY session_id)
-      WHERE date(first_ts/1000, 'unixepoch', 'localtime') >= ?
-        AND date(last_ts/1000, 'unixepoch', 'localtime') <= ?
-      ORDER BY total DESC LIMIT 500`).all(from, to);
-  }
-  return db.prepare(`${SELECT} GROUP BY session_id ORDER BY total DESC LIMIT 500`).all();
+  const where = filters.length ? 'WHERE ' + filters.join(' AND ') : '';
+  return db.prepare(`${SELECT} ${where} GROUP BY tool, session_id ${having}
+    ORDER BY total DESC LIMIT ?`).all(...args, limit);
 }
 
 const csvEsc = (v) => /[",\n]/.test(String(v)) ? `"${String(v).replace(/"/g, '""')}"` : v;

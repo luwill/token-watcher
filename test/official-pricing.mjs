@@ -8,8 +8,10 @@ export async function testOfficialPricing(ok) {
   const db = new DatabaseSync(':memory:');
   const near = (actual, expected) => assert.ok(Math.abs(actual - expected) < 1e-8, `${actual} != ${expected}`);
   try {
-    db.exec('CREATE TABLE events (ts INTEGER, tool TEXT, model TEXT, input_tokens INTEGER, cached_input INTEGER, cache_write INTEGER, output_tokens INTEGER)');
-    const insert = db.prepare('INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?)');
+    db.exec(`CREATE TABLE events (ts INTEGER, tool TEXT, model TEXT, input_tokens INTEGER, cached_input INTEGER,
+      cache_write INTEGER, output_tokens INTEGER, cache_write_1h INTEGER DEFAULT 0, total_tokens INTEGER DEFAULT 0, dedup_key TEXT)`);
+    const insert = db.prepare(`INSERT INTO events (ts, tool, model, input_tokens, cached_input, cache_write, output_tokens)
+      VALUES (?, ?, ?, ?, ?, ?, ?)`);
     const add = (tool, model, fi = 1e6, ci = 1e6, cw = 1e6, oi = 1e6) => insert.run(now, tool, model, fi, ci, cw, oi);
     // 独立预期值含缓存读/写；USD × 2，CNY 不乘汇率。工具合计不等于单次长上下文。
     const cases = [
@@ -24,7 +26,7 @@ export async function testOfficialPricing(ok) {
       ['workbuddy', 'hy4-preview-f', 24.3],
       ['opencode', 'mimo-v2.5-free', 0],
       ['opencode', 'stealth/union-alpha', 0],
-      ['pi', 'deepseek/deepseek-v4-flash-0731', 1.344],
+      ['pi', 'deepseek/deepseek-v4-flash-0731', 0.51],
     ];
     for (const [tool, model, expected] of cases) {
       db.exec('DELETE FROM events');
@@ -90,6 +92,57 @@ export async function testOfficialPricing(ok) {
     assert.equal(gaps.cny, 0);
     assert.deepEqual(new Set(gaps.unpriced), new Set([...guarded, ...unknown]));
     ok('别名/免费价严格限定来源；自动路由与未知模型继续明确缺价', true);
+
+    const dec = Date.UTC(2026, 11, 11, 4);
+    const aliases = [
+      ['ccmr', 'qwen4-max-preview', 40.5],
+      ['workbuddy', 'hy4-flash-free', 2.52],
+      ['antigravity', 'gemini-4-argon-f', 48.4],
+      ['antigravity', 'gemini-4-hydrogen-tiered', 18.15],
+      ['antigravity', 'gemini-flash-worker-agy', 18.15],
+      ['antigravity', 'gemini-pro-orchestrator', 48.4],
+      ['antigravity', 'gemini-pro-orchestrator-neon', 36.3],
+      ['antigravity', 'gemini-3.8-flash-tiered', 9.15],
+    ];
+    db.exec('DELETE FROM events');
+    for (const [tool, model] of aliases) add(tool, model, 1e6, 1e6, 0, 1e6);
+    const mapped = aggregateCosts(db, 0, { rate: 2, now: dec });
+    for (const [tool, model, expected] of aliases) {
+      near(mapped.by_tool_model.find(r => r.tool === tool && r.model === model).cost_cny, expected);
+      assert.equal(officialPrice(model, { tool: 'unknown', now: dec }), null);
+    }
+    assert.deepEqual(mapped.unpriced, []);
+    near(mapped.cny, aliases.reduce((s, a) => s + a[2], 0));
+    ok('Antigravity 逐请求角色、千问旧 ID 和 WorkBuddy 赠送档按来源计算 API 等值', true);
+    const qwen = now => officialPrice('qwen4-max-preview', { tool: 'ccmr', now });
+    assert.equal(qwen(Date.UTC(2026, 10, 25, 2) - 1), null);
+    assert.equal(qwen(Date.UTC(2026, 10, 25, 2)).input_write, 12.5);
+    const agy = (model, now) => officialPrice(model, { tool: 'antigravity', now });
+    assert.equal(agy('gemini-pro-orchestrator', Date.UTC(2026, 11, 1) - 1).input_miss, 2);
+    assert.equal(agy('gemini-pro-orchestrator', Date.UTC(2026, 11, 1)).input_miss, 4);
+    assert.equal(agy('gemini-flash-worker-agy', dec).input_write, null);
+    assert.equal(agy('gemini-flash-worker-agy', Date.UTC(2027, 0, 12)).input_write, 1.875);
+    assert.equal(agy('gemini-pro-orchestrator-neon', Date.UTC(2027, 0, 12)).input_write, 3.75);
+    ok('官方切换时间以估值日判断，未公布缓存写价不补零', true);
+
+    db.exec('DELETE FROM events');
+    const free = 'qiniu/conatus-free';
+    const start = Date.UTC(2026, 9, 23, 16), end = Date.UTC(2026, 11, 31, 16);
+    // 两侧跨 UTC+8 午夜，前后各一条缺价。跨历史缓存/当天、活动结束后复算都必须一致。
+    for (const ts of [start - 1, start, end - 1, end]) insert.run(ts, 'ccmr', free, 11, 13, 0, 17);
+    insert.run(start, 'unknown', free, 2, 0, 0, 0);
+    const promo = aggregateCosts(db, 0, { now: end + 86400000 });
+    assert.equal(promo.cny, 0);
+    assert.equal(promo.by_model[0].tokens, 82);
+    assert.equal(promo.unpriced_tokens, 84);
+    const graph = await computeCosts(db, 90, { now: end + 3600000 });
+    assert.equal(graph.by_model[0].tokens, 82);
+    assert.equal(graph.unpriced_tokens, 84);
+    assert.equal(graph.by_day.reduce((a, d) => a + d.unpriced_tokens, 0), 84);
+    assert.ok(graph.by_day.some(d => d.models[free] === 0));
+    const override = { [free]: { currency: 'CNY', input_miss: 3, input_hit: 1, output: 5 } };
+    near(aggregateCosts(db, 0, { now: dec, table: override }).cny, (4 * (33 + 13 + 85) + 6) / 1e6);
+    ok('七牛限免按调用时的北京时间判断，期限之外和其他来源不自动免费，支持用户价覆盖', true);
 
     db.exec('DELETE FROM events');
     for (const [tool, model] of cases) add(tool, model);

@@ -1,9 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DATA_DIR, SOURCES } from './config.js';
-import { loadPricing, aggregateCosts } from './pricing.js';
-import { ensurePrices } from './litellm.js';
-import { ensureFxRate } from './fx.js';
+import { preparePricing, aggregateWindowCosts } from './pricing.js';
 
 /**
  * 订阅 ROI：本月"API 等值成本" vs "订阅实付"。
@@ -32,25 +30,18 @@ export async function loadSubscriptions(path = SUBS_PATH) {
 const r2 = (x) => Math.round(x * 100) / 100;
 const r4 = (x) => Math.round(x * 1e4) / 1e4; // 小额 API 等值（月费零头的订阅早期）r2 会抹成 0
 
-export async function computeRoi(db, { rate = null } = {}) {
-  const subs = await loadSubscriptions();
-  const monthStart = new Date();
+export async function computeRoi(db, { rate = null, now = Date.now(), pricing } = {}) {
+  // CLI 单独调用时也要加载 LiteLLM 索引，避免非本地牌价模型漏算。
+  const [subs, prices] = await Promise.all([loadSubscriptions(), preparePricing(pricing, rate)]);
+  return summarizeRoi(db, { now, pricing: prices.pricing, rate: prices.fx.rate, subs });
+}
+
+export function summarizeRoi(db, { rate, now, pricing, subs }) {
+  const monthStart = new Date(now);
   monthStart.setDate(1); monthStart.setHours(0, 0, 0, 0);
   const from = monthStart.getTime();
 
-  if (rate == null) {
-    const pricing = await loadPricing();
-    const fx = await Promise.race([
-      ensureFxRate(pricing),
-      new Promise(r => setTimeout(() => r({ rate: pricing.usd_to_cny || 7.2, source: 'default' }), 2500)),
-    ]);
-    rate = fx.rate;
-  }
-
-  // LiteLLM 索引必须先就位（serve 里由费用卡顺带加载，CLI 单跑 roi 时没人调过——
-  // 不加载则订阅工具的非 pricing.json 模型全部按"未配价"漏算，ROI 严重偏低）
-  await Promise.race([ensurePrices().catch(() => {}), new Promise(r => setTimeout(r, 1500))]);
-  const month = aggregateCosts(db, from, { rate, table: (await loadPricing()).models || {} });
+  const month = aggregateWindowCosts(db, from, { rate, table: pricing.models || {}, now });
   const byTool = new Map(month.by_tool.map(t => [t.tool, t.cost_cny]));
   const creditsByTool = new Map();
   for (const r of db.prepare(
