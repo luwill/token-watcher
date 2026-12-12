@@ -8,8 +8,8 @@
 class TokenWatcher < Formula
   desc "Local real-time token usage & quota dashboard for AI coding agents"
   homepage "https://github.com/luwill/token-watcher"
-  url "https://registry.npmjs.org/token-watcher/-/token-watcher-1.9.8.tgz"
-  sha256 "112057b8f25643aea5986f63579e4324f117802e15e0c93186a2dd885cda8acf" # update-formula.sh 回填
+  url "https://registry.npmjs.org/token-watcher/-/token-watcher-1.10.0.tgz"
+  sha256 "bdd62ef13ec4266c86630a75a8afaab15b1810d0bd38fafe808acdfb5dd2ff86" # update-formula.sh 回填
   license "MIT"
 
   depends_on "node"
