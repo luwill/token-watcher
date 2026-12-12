@@ -4,7 +4,7 @@
 <dict>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleName</key><string>token-watcher</string>
-  <key>CFBundleDisplayName</key><string>Token Stats</string>
+  <key>CFBundleDisplayName</key><string>Token Watcher</string>
   <key>CFBundleIdentifier</key><string>com.tokenwatcher.bar</string>
   <key>CFBundleVersion</key><string>1.0</string>
   <key>CFBundleShortVersionString</key><string>1.0</string>

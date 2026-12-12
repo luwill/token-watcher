@@ -169,6 +169,25 @@ async function dashboardCases(ok) {
     cssVar: () => '', chartTooltip: (_k, o) => o, isLight: () => false,
   });
   vm.runInContext(`${src.slice(start, end)}\nglobalThis.__load = loadSessions;`, context);
+  // 驱动真实趋势图选项和点击处理器。跨年同月同日之间有空日期，数组序号不能直接套到原始行。
+  const byDay = ['2025-12-10', '2026-12-10'].map(day => ({ day, total: 5, tools: { codex: 5 } }));
+  let trend, onClick;
+  context.charts.trend = { getWidth: () => 950, setOption(o) { trend = o; }, on(_, f) { onClick = f; } };
+  Object.assign(context, await import('../web/lib/series.js'), await import('../web/lib/theme.js'), {
+    days: 0, lastSummary: { by_day: byDay }, TOOL_SLOT: new Map(), DAY_GRID: {}, BAR_MAX_W: 20,
+    clearEmpty() {}, legendExtraBottom: () => 0, gridBottom: () => 0, toolColor: () => 'blue',
+  });
+  el('sessions-panel').scrollIntoView = () => {};
+  el('sess-date').value = '2026-12-12';
+  vm.runInContext(src.slice(src.indexOf('function renderTrend('), src.indexOf('const rangeLabel =')), context);
+  context.renderTrend(byDay);
+  const axis = trend.xAxis.data;
+  onClick({ componentType: 'series', name: axis.at(-1), dataIndex: axis.length - 1 });
+  await context.__load();
+  ok('跨年同一天按完整日期钻取，自动刷新保留选中日期', axis.length > 2 &&
+    requests.length === 2 && requests.every(url => url.includes('day=2026-12-10')) &&
+    el('sess-date').value === '2026-12-10', requests.join(', '));
+  requests.length = 0;
   await context.__load('2026-10-12');
   const rows = el('sessions').rows;
   const click = async (row) => { row?.handlers.click?.(); await new Promise(r => setImmediate(r)); };

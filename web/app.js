@@ -1,10 +1,11 @@
 /* Token Watcher 面板：fetch /api/summary 渲染，SSE 实时刷新。
  * 纯逻辑（格式化/系列选择/配色/悬浮框定位）在 lib/ 下，可被 test/run.mjs 直接 import。
  * ECharts 走全局 UMD（index.html 里的 <script>），不参与模块图。 */
-import { esc, fmt, fmtShort, hhmm, ymd, windowLabel, fmtCountdown, prettyModel, displayModelName, roiBadge } from './lib/format.js';
+import { esc, fmt, fmtShort, hhmm, windowLabel, fmtCountdown, prettyModel, displayModelName, roiBadge } from './lib/format.js';
 import {
-  TOOL_COLORS, TOOL_LABEL, MODEL_PALETTE, OTHER_COLOR, OTHER_DECAL, HEAT_COLORS, HEAT_EMPTY,
+  TOOL_COLORS, TOOL_LABEL, MODEL_PALETTE, OTHER_COLOR, OTHER_DECAL,
 } from './lib/theme.js';
+import { createHeatmap } from './lib/heatmap.js';
 import { pickSeries, assignSlots, stackTipFormatter, dayAxis, fillDays } from './lib/series.js';
 import { chartTooltip as makeTooltip } from './lib/tooltip.js';
 import { usageUrl } from './lib/devices.js';
@@ -16,7 +17,6 @@ let sessionsRequest = 0;
 let toolsRequest = 0;
 let speedRequest = 0;
 let topView = 'overview';
-let heatMode = 'd';
 let lastSummary = null;
 
 const charts = {};
@@ -33,6 +33,7 @@ for (const [k, id] of [['trend', 'ch-trend'], ['model', 'ch-model'], ['tool', 'c
 // 成对行布局会拉伸图表容器，ECharts 需显式 resize 才重排；
 // 必须先比对尺寸再 resize，否则与 flex 布局形成反馈循环（容器无限拉长）
 for (const c of Object.values(charts)) {
+  if (c === charts.heat) continue; // 热力图在自身宽度变化时重新计算方格和容器高度
   const dom = c.getDom();
   let lastW = 0, lastH = 0;
   new ResizeObserver(() => {
@@ -45,8 +46,6 @@ for (const c of Object.values(charts)) {
 }
 window.addEventListener('resize', () => {
   Object.values(charts).forEach(c => c.resize());
-  // 布局稳定后重算格子尺寸（视口动画期间 clientWidth 会有中间态）
-  setTimeout(() => { if (lastSummary) renderHeatmap(lastSummary.by_day_all); }, 150);
 });
 
 /** 按 charts 里的实例名取容器，交给统一的悬浮框配置（定位与裁切处理在 lib/tooltip.js） */
@@ -82,23 +81,29 @@ const LIGHT_TOOL_COLORS = {
 };
 const toolColor = (t, fallback) => (isLight() && LIGHT_TOOL_COLORS[t]) || TOOL_COLORS[t] || fallback;
 
-// GitHub 浅色版热力阶（白底淡→深绿、空格浅灰）；深色版常量在 lib/theme.js
-const HEAT_COLORS_LIGHT = ['#9be9a8', '#40c463', '#30a14e', '#216e39'];
-const heatColors = () => (isLight() ? HEAT_COLORS_LIGHT : HEAT_COLORS);
-const heatEmpty = () => (isLight() ? '#ebedf0' : HEAT_EMPTY);
-
 /** 空态：清掉旧图并显示占位文案；数据回来时由 clearEmpty 恢复 */
-function markEmpty(key) {
+function markEmpty(key, message = '范围内无数据') {
   const el = charts[key]?.getDom();
   if (!el) return;
   charts[key].clear();
   el.classList.add('empty');
-  el.dataset.empty = '范围内无数据';
+  el.dataset.empty = message;
 }
 function clearEmpty(key) {
   const el = charts[key]?.getDom();
   if (el && el.classList.contains('empty')) { el.classList.remove('empty'); delete el.dataset.empty; }
 }
+
+const renderHeatmap = createHeatmap(charts.heat, {
+  buttons: {
+    d: document.getElementById('hm-d'),
+    w: document.getElementById('hm-w'),
+    c: document.getElementById('hm-c'),
+  },
+  legend: document.getElementById('heat-legend'),
+  theme: () => ({ light: isLight(), labelColor: cssVar('--dim') }),
+  setEmpty: empty => empty ? markEmpty('heat') : clearEmpty('heat'),
+});
 
 /** 无告警规则的配额条（Claude 官方窗口 / GLM）仅用于展示配色的阈值，不产生告警 */
 const DISPLAY_WARN_PCT = 70;
@@ -156,7 +161,7 @@ function render() {
     if (option) { option.textContent = d.label; if (d.id === 'unknown') option.hidden = !d.events; }
   }
   const cards = [
-    [fmt(t.all_time_tokens), '累计 Tokens'],
+    [fmt(t.all_time_tokens), s.health?.some(h => h.estimated_tokens) ? '累计 Tokens（含估算）' : '累计 Tokens'],
     [fmt(t.today_tokens), '今日消耗'],
     [fmt(t.last7d_tokens), '近 7 天消耗'],
     [fmt(t.peak_day_tokens), '峰值单日'],
@@ -281,8 +286,12 @@ function renderStatus(quota, balances, rates, recon, costs, credits) {
     const rc = (recon || []).find(r => r.id === b.id);
     let reconLine = '';
     if (rc && rc.delta != null && rc.spend != null) {
-      const ok = Math.abs(rc.delta + rc.spend) < Math.max(1, rc.spend * 0.3) ? '✓' : '⚠';
-      reconLine = `<div class="recon dim">${ok} ${rc.hours}h 余额 ${rc.delta.toFixed(2)} ¥ vs 统计 ${-rc.spend.toFixed(2)} ¥</div>`;
+      const hours = rc.observed_hours ?? rc.hours;
+      const span = hours < 1 ? `${Math.ceil(hours * 60)} 分钟` : `${+hours.toFixed(1)} 小时`;
+      const status = rc.unpriced_tokens ? `${fmt(rc.unpriced_tokens)} tokens 未计价`
+        : Math.abs(rc.delta + rc.spend) < Math.max(1, rc.spend * 0.3) ? '✓' : '⚠';
+      const spend = rc.unpriced_tokens && !rc.spend ? '—' : `¥${rc.spend.toFixed(2)}`;
+      reconLine = `<div class="recon dim">${span} 余额变动 ¥${rc.delta.toFixed(2)} · 估算费用 ${spend} ${status}</div>`;
     }
     html += `<div class="quota-card">
       <div class="quota-head"><span class="q-title">${esc(b.provider)} 余额</span>
@@ -296,19 +305,22 @@ function renderStatus(quota, balances, rates, recon, costs, credits) {
   }
 
   // API 花费
-  if (costs && (costs.today_cny > 0 || costs.all_cny > 0)) {
+  if (costs && (costs.by_tool?.length || costs.unpriced_tokens || costs.all_cny > 0)) {
     const chips = esc((costs.by_tool || []).slice(0, 4)
       .map(t => `${TOOL_LABEL[t.tool] || t.tool} ¥${t.cost_cny.toFixed(2)}`).join(' · '));
-    const unpriced = costs.unpriced?.length ? `<div class="recon dim" title="${esc(costs.unpriced.map(prettyModel).join(', '))}">⚠ ${costs.unpriced.length} 个模型未配价</div>` : '';
+    const gapDetails = (costs.unpriced_by_tool_model || []).map(g =>
+      `${TOOL_LABEL[g.tool] || g.tool} · ${prettyModel(g.model) || '未知模型'} · ${fmt(g.tokens)}`).join('\n');
+    const unpriced = costs.unpriced_tokens ? `<div class="recon dim" title="${esc(gapDetails)}">累计 ${fmt(costs.unpriced_tokens)} tokens 未计价</div>` : '';
+    const money = (cost, missing, priced) => missing && !priced ? '—' : `${missing ? '部分 ' : ''}¥ ${cost.toFixed(2)}`;
+    const fxLabel = { manual: '手动', cache: '缓存', default: '默认' }[costs.fx_source] || '参考汇率';
     whtml += `<div class="quota-card">
-      <div class="quota-head"><span class="q-title">API 花费（LiteLLM 牌价）</span>
-        <span class="q-reset" title="${costs.fx_ts ? '汇率时间 ' + esc(new Date(costs.fx_ts).toLocaleString('zh-CN')) : ''}">USD×${esc(costs.usd_to_cny)}${costs.fx_source === 'manual' ? '' : ' ·实时'}</span></div>
+      <div class="quota-head"><span class="q-title">API 等值估算</span>
+        <span class="q-reset" title="${costs.fx_ts && costs.fx_source !== 'manual' ? '汇率时间 ' + esc(new Date(costs.fx_ts).toLocaleString('zh-CN')) : ''}">USD×${esc(costs.usd_to_cny)} · ${fxLabel}</span></div>
       <div class="q-meta" style="margin-top:2px">
-        <span class="stat-value">今日 ¥ ${costs.today_cny.toFixed(2)}</span>
-        <span class="dim">近7天 ¥ ${costs.last7d_cny.toFixed(2)}</span>
+        <span class="stat-value">今日 ${money(costs.today_cny, costs.today_unpriced_tokens, costs.today_by_tool?.length)}</span>
+        <span class="dim">近7天 ${money(costs.last7d_cny, costs.last7d_unpriced_tokens, costs.last7d_priced)}</span>
       </div>
-      <div class="recon dim" title="${chips}">${chips}</div>
-      <div class="recon dim" style="margin-top:2px">ccmr 为实付 · 订阅工具为 API 等值成本</div>
+      ${chips ? `<div class="recon dim" title="${chips}">累计 · ${chips}</div>` : ''}
       ${unpriced}
     </div>`;
   }
@@ -407,7 +419,7 @@ function renderCostDay(byDay) {
       const n = displayModelName(m);
       models[n] = (models[n] || 0) + c;
     }
-    return { day, models };
+    return { day, models, missing: byDayMap.get(day)?.unpriced_tokens || 0 };
   });
   const { keys, rest } = pickSeries(rows, r => r.models, MODEL_PALETTE.length);
   const slots = assignSlots(keys, MODEL_PALETTE.length, MODEL_SLOT);
@@ -415,17 +427,23 @@ function renderCostDay(byDay) {
   const sumOf = (names, day) => names.reduce((s, n) => s + (day[n] || 0), 0);
   const barOf = (name, names, itemStyle) => ({
     name, type: 'bar', stack: 'c', barMaxWidth: BAR_MAX_W, itemStyle,
-    data: rows.map(r => { const v = sumOf(names, r.models); return v > 0 ? +v.toFixed(4) : 0; }),
+    data: rows.map(r => sumOf(names, r.models)),
   });
   const series = keys.map(n => barOf(n, [n], { color: MODEL_PALETTE[slots.get(n)] }));
   if (rest.length) series.push(barOf(otherName, rest, { color: OTHER_COLOR, decal: OTHER_DECAL }));
+  const costTip = stackTipFormatter(v => v > 0 && v < 0.005 ? '不足 ¥0.01' : `¥${v.toFixed(2)}`,
+    i => rows[i]?.models || {}, rest, otherName);
   charts.costday.setOption({
     animation: false,
     grid: { ...DAY_GRID, bottom: gridBottom(rows.length) + legendExtraBottom(series.map(s => s.name), charts.costday.getWidth()) },
     tooltip: chartTooltip('costday', {
       trigger: 'axis',
-      formatter: stackTipFormatter(
-        (v) => `¥${v.toFixed(2)}`, i => rows[i]?.models || {}, rest, otherName, 0.005),
+      formatter: params => {
+        const row = rows[params[0].dataIndex];
+        if (!row.missing) return costTip(params);
+        const detail = Object.keys(row.models).length ? costTip(params) : esc(row.day);
+        return `${detail}<br>${fmt(row.missing)} tokens 未计价`;
+      },
     }),
     // plain（默认）会换行铺开，保证每条系列都能直接看到，不用翻页
     legend: { textStyle: { color: cssVar('--dim'), fontSize: 11 }, bottom: 0, itemWidth: 14, itemHeight: 9, itemGap: 10 },
@@ -464,10 +482,20 @@ function renderBalanceStatus(list) {
   }
 }
 
+// 健康表按服务端 SOURCES 顺序给出全部注册源，页脚只补充需要说明的采集口径。
+const sourceNotes = {
+  antigravity: 'Antigravity 优先读取日志中的真实 token 用量。旧日志缺少用量字段时，按完整上下文和字符估算。',
+  doubaowork: '豆包工作（桌面 App）的 Token 用量，读取其 IndexedDB 快照。',
+};
+
 /** 数据源健康条 */
 function renderHealth(health) {
   const host = document.getElementById('health');
   if (!host || !health?.length) return;
+  document.getElementById('source-list').innerHTML = health.map(({ tool }) => {
+    const name = esc(tool === 'grok' ? 'Grok Build' : TOOL_LABEL[tool] || tool);
+    return sourceNotes[tool] ? `<span title="${esc(sourceNotes[tool])}">${name}</span>` : name;
+  }).join(' · ');
   const ago = (ts) => {
     if (!ts) return '无';
     const m = Math.floor((Date.now() - ts) / 60000);
@@ -475,15 +503,18 @@ function renderHealth(health) {
     if (m < 1440) return `${Math.floor(m / 60)}时`;
     return `${Math.floor(m / 1440)}天`;
   };
-  const dot = { ok: 'var(--good-dot)', empty: '#55556a', stale: 'var(--warn)', error: 'var(--bad)' };
-  const label = { ok: '', empty: ' 无数据', stale: ' 疑似停更', error: ' 解析错误' };
+  const dot = { ok: 'var(--good-dot)', empty: '#55556a', missing: '#55556a',
+    unavailable: 'var(--warn)', stale: 'var(--warn)', error: 'var(--bad)' };
+  const label = { ok: '', empty: ' 无数据', missing: ' 未找到源', unavailable: ' 暂不可读', stale: ' 疑似停更', error: ' 解析错误' };
   // ccmr 的总数含网关日志补记（transcript 没落盘、厂商照样计费的请求），悬浮时说明来源
   const tip = (h) => (h.last_error || (h.last_event_ts ? '最近事件 ' + new Date(h.last_event_ts).toLocaleString('zh-CN') : '')) +
-    (h.gateway_supplement?.n ? ` · 含网关补记 ${h.gateway_supplement.n} 条（transcript 未落盘的请求）` : '');
+    (h.gateway_supplement?.n ? ` · 含网关补记 ${h.gateway_supplement.n} 条（transcript 未落盘的请求）` : '') +
+    (h.estimated_tokens ? ` · 含估算记录 ${fmt(h.estimated_tokens)} tokens` : '') +
+    (h.tool === 'doubao' || h.tool === 'doubaowork' ? ' · 仅有输入上下文用量' : '');
   host.innerHTML = health.map(h =>
     `<span class="h-chip" title="${esc(tip(h))}">
-      <i style="background:${dot[h.status] || '#55556a'}"></i>${esc(TOOL_LABEL[h.tool] || h.tool)}
-      <b>${ago(h.last_event_ts)}</b><em class="${h.status === 'ok' ? '' : 'warn'}">${label[h.status] || ''}</em>
+      <i style="background:${h.poll_error && h.status === 'ok' ? 'var(--warn)' : dot[h.status] || '#55556a'}"></i>${esc(TOOL_LABEL[h.tool] || h.tool)}
+      <b>${ago(h.last_event_ts)}</b><em class="${h.status === 'ok' && !h.poll_error ? '' : 'warn'}">${label[h.status] || ''}${h.poll_error ? ' ' + esc(h.poll_error) : ''}</em>
     </span>`).join('');
 }
 
@@ -524,8 +555,9 @@ function renderTrend(byDay) {
     // plain（默认）换行铺开，工具变多或窄屏时不把条目藏进翻页
     legend: { textStyle: { color: cssVar('--dim'), fontSize: 11 }, bottom: 0, itemWidth: 14, itemHeight: 9, itemGap: 10 },
     xAxis: {
-      type: 'category', data: rows.map(r => r.day.slice(5)),
-      axisLabel: { color: cssVar('--dim'), rotate: rows.length > 31 ? 45 : 0, fontSize: 11 },
+      // 类目用完整日期，轴标签才省略年份。点击与提示始终能区分跨年同一天。
+      type: 'category', data: rows.map(r => r.day),
+      axisLabel: { formatter: day => day.slice(5), color: cssVar('--dim'), rotate: rows.length > 31 ? 45 : 0, fontSize: 11 },
       axisLine: { lineStyle: { color: cssVar('--border') } },
     },
     yAxis: {
@@ -539,21 +571,25 @@ function renderTrend(byDay) {
 // 点击趋势图某天 → 会话钻取
 charts.trend.on('click', (params) => {
   if (params.componentType !== 'series') return;
-  const day = (lastSummary?.by_day || []).find(r => r.day.slice(5) === params.name)?.day;
-  if (day) {
+  const day = params.name;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(day)) {
     loadSessions(day);
     document.getElementById('sessions-panel').scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
 });
 
-/** 工具活动（Claude/ccmr tool_use + ZCode tool_usage；Codex 本地无记录） */
+const rangeLabel = n => n ? `近 ${n} 天` : '全部';
+
+/** 工具活动 */
 async function renderToolActivity() {
   const request = ++toolsRequest;
   try {
     const res = await fetch(usageUrl('/api/tool-activity', { days }, device));
-    const { tools } = await res.json();
+    if (!res.ok) throw new Error(`服务返回 ${res.status}`);
+    const { tools, days: rangeDays } = await res.json();
     if (request !== toolsRequest) return;
     if (!charts.toolsAct) return;
+    document.getElementById('tools-range').textContent = rangeLabel(rangeDays);
     if (!tools?.length) return markEmpty('toolsAct');
     clearEmpty('toolsAct');
     const rows = [...tools].reverse();
@@ -586,7 +622,11 @@ async function renderToolActivity() {
       },
       series,
     }, true);
-  } catch { /* 静默 */ }
+  } catch {
+    if (request !== toolsRequest || !charts.toolsAct) return;
+    document.getElementById('tools-range').textContent = '';
+    markEmpty('toolsAct', '工具调用数据加载失败');
+  }
 }
 
 /** 会话钻取：某天的会话列表 + 单会话 token 曲线 */
@@ -594,7 +634,7 @@ async function loadSessions(day) {
   const request = ++sessionsRequest;
   const dateInput = document.getElementById('sess-date');
   const d = day || dateInput.value || new Date().toLocaleDateString('sv-SE');
-  if (!day) dateInput.value = d;
+  dateInput.value = d;
   document.getElementById('sess-day').textContent = `· ${d}`;
   try {
     const res = await fetch(usageUrl('/api/sessions', { day: d }, device));
@@ -609,7 +649,7 @@ async function loadSessions(day) {
     // session_id 为 NULL 的行（如 Cursor 账户级计费）没有可钻取的会话：照常显示，但不挂指针与点击
     const hasSid = (s) => s.session_id != null && s.session_id !== '';
     host.innerHTML = `<table>
-      <thead><tr><th>时间段</th><th>工具</th><th>模型</th><th>项目</th><th class="num">tokens</th><th class="num">调用</th><th class="num">峰值上下文(估)</th></tr></thead>
+      <thead><tr><th>时间段</th><th>工具</th><th>模型</th><th>项目</th><th class="num">tokens</th><th class="num">记录数</th><th class="num">单条峰值</th></tr></thead>
       <tbody>${sessions.map(s => `<tr${hasSid(s) ? ` class="sess-row" data-sid="${esc(s.session_id)}" data-tool="${esc(s.tool)}"` : ''}>
         <td class="dim" style="font-variant-numeric:tabular-nums">${hh(s.first_ts)}–${hh(s.last_ts)}</td>
         <td><span class="badge ${esc(s.tool)}">${esc(TOOL_LABEL[s.tool] || s.tool)}</span></td>
@@ -647,7 +687,7 @@ async function showSessionDetail(sid, tool) {
     charts.sess.resize();
     charts.sess.setOption({
       animation: false,
-      title: { text: `${TOOL_LABEL[tool] || tool} · ${sid.slice(0, 18)}… · ${events.length} 次调用`, textStyle: { color: cssVar('--dim'), fontSize: 12 }, left: 4, top: 0 },
+      title: { text: `${TOOL_LABEL[tool] || tool} · ${sid.slice(0, 18)}… · ${events.length} 条记录`, textStyle: { color: cssVar('--dim'), fontSize: 12 }, left: 4, top: 0 },
       grid: { left: 70, right: 20, top: 30, bottom: 30 },
       // 这条线是 symbol:'none'，没有可命中的图元 → 必须 axis 触发，否则悬浮框永远不弹
       tooltip: chartTooltip('sess', {
@@ -655,7 +695,7 @@ async function showSessionDetail(sid, tool) {
         formatter: (params) => {
           const e = events[params?.[0]?.dataIndex];
           if (!e) return '';
-          return `${new Date(e.ts).toLocaleTimeString('zh-CN')}<br/>合计 ${fmt(e.total_tokens)}<br/>输入 ${fmtShort(e.input_tokens)} · 缓存 ${fmtShort(e.cached_input)} · 输出 ${fmtShort(e.output_tokens)}`;
+          return `${new Date(e.ts).toLocaleTimeString('zh-CN')}<br/>合计 ${fmt(e.total_tokens)}<br/>输入 ${fmt(e.input_tokens)} · 缓存读 ${fmt(e.cached_input)} · 缓存写 ${fmt(e.cache_write)} · 输出 ${fmt(e.output_tokens)}`;
         },
       }),
       xAxis: { type: 'category', data: events.map(e => new Date(e.ts).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })), axisLabel: { color: cssVar('--dim'), fontSize: 10 } },
@@ -677,7 +717,7 @@ document.getElementById('export-btn').addEventListener('click', () => {
 document.getElementById('device').addEventListener('change', (event) => {
   device = event.target.value;
   // Invalidate dependent requests immediately, before the new summary arrives.
-  sessionsRequest++; toolsRequest++; sessionDetailRequest++;
+  sessionsRequest++; toolsRequest++; speedRequest++; sessionDetailRequest++;
   document.getElementById('sess-detail').style.display = 'none';
   charts.sess.clear();
   setTopView('overview');
@@ -804,7 +844,7 @@ function renderModel(byModel) {
     animation: false,
     grid: { left: 130, right: 40, top: 10, bottom: 30 },
     tooltip: chartTooltip('model', {
-      formatter: (p) => `${esc(p.name)}<br/>tokens ${fmt(p.value)} · ${rows[p.dataIndex].n} 次调用`,
+      formatter: (p) => `${esc(p.name)}<br/>tokens ${fmt(p.value)} · ${rows[p.dataIndex].n} 条记录`,
     }),
     xAxis: { type: 'value', axisLabel: { color: cssVar('--dim'), formatter: fmtShort }, splitLine: { lineStyle: { color: cssVar('--gridline') } } },
     yAxis: { type: 'category', data: names, axisLabel: { color: cssVar('--text-soft'), fontSize: 11, width: 118, overflow: 'truncate' } },
@@ -831,7 +871,7 @@ function renderTool(byTool) {
     },
     legend: { textStyle: { color: cssVar('--dim'), fontSize: 11 }, bottom: 0, itemWidth: 14, itemHeight: 9, itemGap: 10 },
     tooltip: chartTooltip('tool', {
-      formatter: (p) => `${esc(p.name)}<br/>tokens ${fmt(p.value)} · 占比 ${p.percent}% · ${byTool[p.dataIndex].n} 次`,
+      formatter: (p) => `${esc(p.name)}<br/>tokens ${fmt(p.value)} · 占比 ${p.percent}% · ${byTool[p.dataIndex].n} 条记录`,
     }),
     series: [{
       type: 'pie', radius: ['44%', '66%'], center: ['50%', '40%'],
@@ -842,189 +882,14 @@ function renderTool(byTool) {
   }, true);
 }
 
-/** 日历热力图：绿色梯度、圆角方块、月份标签在下、每日/每周/累计三模式 */
-function heatData(byDayAll) {
-  const dayMap = new Map(byDayAll.map(r => [r.d, r.total]));
-  if (heatMode === 'w') {
-    // 每周：每天着色为其所在周（周一起始）的总量
-    const weekKey = (d) => {
-      const dt = new Date(d + 'T00:00:00');
-      dt.setDate(dt.getDate() - (dt.getDay() + 6) % 7);
-      return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
-    };
-    const weekTotals = new Map();
-    for (const [d, v] of dayMap) {
-      const k = weekKey(d);
-      weekTotals.set(k, (weekTotals.get(k) || 0) + v);
-    }
-    return [...dayMap.keys()].map(d => [d, weekTotals.get(weekKey(d)) || 0]);
-  }
-  if (heatMode === 'c') {
-    // 累计：每天显示自起始日以来的滚动总和
-    const out = [];
-    let acc = 0;
-    const all = [...dayMap.entries()].sort((a, b) => a[0] < b[0] ? -1 : 1);
-    for (const [d, v] of all) { acc += v; out.push([d, acc]); }
-    return out;
-  }
-  return [...dayMap.entries()];
-}
-
-/**
- * 自管理 tooltip：custom series 的鼠标命中检测不可靠（实测 mousemove 不触发），
- * 改为容器 mousemove + convertFromPixel 反查日期；命中校验=光标落在格子中心半格内。
- */
-function bindHeatTooltip(host, dayMap, cell) {
-  host.__heatData = dayMap;
-  host.__heatCell = cell;
-  if (host.__tipBound) return;
-  host.__tipBound = true;
-  let tip = document.createElement('div');
-  tip.className = 'heat-tip';
-  document.body.appendChild(tip);
-  const labelOf = () => heatMode === 'w' ? '所在周' : heatMode === 'c' ? '累计至当日' : '当日';
-  host.addEventListener('mousemove', (e) => {
-    const rect = host.getBoundingClientRect();
-    const x = e.clientX - rect.left, y = e.clientY - rect.top;
-    let d = null, v = null;
-    try {
-      const ts = charts.heat.convertFromPixel({ calendarIndex: 0 }, [x, y]);
-      if (Number.isFinite(ts)) {
-        const dt = new Date(ts);
-        const key = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
-        // 命中校验：反查日期的格子中心须在光标半格范围内（排除标签/空白区误报）
-        const pix = charts.heat.convertToPixel({ calendarIndex: 0 }, key);
-        if (pix && Math.abs(pix[0] - x) <= host.__heatCell / 2 && Math.abs(pix[1] - y) <= host.__heatCell / 2) {
-          d = key;
-          v = host.__heatData.get(key) || 0;
-        }
-      }
-    } catch { /* 图表未就绪 */ }
-    if (!d) { tip.style.display = 'none'; return; }
-    tip.innerHTML = `${d}<br>${v > 0 ? labelOf() + ' ' + fmt(v) + ' tokens' : '无用量'}`;
-    tip.style.display = 'block';
-    const tw = tip.offsetWidth, th = tip.offsetHeight;
-    let tx = e.clientX + 12, ty = e.clientY - th - 10;
-    if (tx + tw > window.innerWidth - 8) tx = e.clientX - tw - 12;
-    if (ty < 8) ty = e.clientY + 14;
-    tip.style.left = tx + 'px';
-    tip.style.top = ty + 'px';
-  });
-  host.addEventListener('mouseleave', () => { tip.style.display = 'none'; });
-}
-
-function renderHeatmap(byDayAll) {
-  if (!byDayAll?.length) {
-    const host = document.getElementById('ch-heat');
-    host.__heatData = new Map();
-    return markEmpty('heat');
-  }
-  clearEmpty('heat');
-  // GitHub 惯例：固定显示近一年；custom series 精确绘制，栅格间距横竖严格一致
-  const host = document.getElementById('ch-heat');
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const yearAgo = new Date(today.getTime() - 364 * 864e5);
-  const start = `${yearAgo.getFullYear()}-${String(yearAgo.getMonth() + 1).padStart(2, '0')}-${String(yearAgo.getDate()).padStart(2, '0')}`;
-  const end = byDayAll[byDayAll.length - 1].d;
-
-  const nWeeks = Math.max(1, Math.ceil((new Date(end) - new Date(start)) / 864e5 / 7) + 1);
-  const availW = (host.clientWidth || 900) - 14;
-  const cell = Math.max(8, Math.min(18, Math.floor(availW / nWeeks))); // 栅格步长（横竖同值）
-  const gap = Math.max(2, Math.round(cell * 0.2));
-  // 容器高度必须精确等于 top(6) + 7 行 × cell + bottom(26)：
-  // ECharts 在 top+bottom 同时给定时把行距归一为 auto（按可用高度均分），多 1px 都会被摊进行距
-  const hostH = cell * 7 + 32;
-  host.style.height = hostH + 'px';
-  charts.heat.resize();
-
-  // 全日期序列（含无数据日，作为最深色阶），GitHub 式分档着色
-  const dayMap = new Map(byDayAll.map(r => [r.d, r.total]));
-  const data = [];
-  for (let dt = new Date(start + 'T00:00:00'); dt <= new Date(end + 'T00:00:00'); dt.setDate(dt.getDate() + 1)) {
-    const key = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
-    data.push([key, dayMap.get(key) || 0]);
-  }
-  const max = Math.max(...data.map(x => x[1]), 1);
-  const STOPS = [heatEmpty(), ...heatColors()];
-  const colorOf = (v) => {
-    if (v <= 0) return HEAT_EMPTY;
-    const r = v / max;
-    const idx = r <= 0.15 ? 1 : r <= 0.35 ? 2 : r <= 0.6 ? 3 : r <= 0.85 ? 4 : 5;
-    return STOPS[idx];
-  };
-
-  charts.heat.setOption({
-    animation: false,
-    calendar: {
-      range: [start, end],
-      left: 14, top: 6, bottom: 26,
-      cellSize: [cell, cell],           // 配合容器高度精确对齐，横竖步长一致
-      splitLine: { show: false },
-      itemStyle: { color: 'rgba(0,0,0,0)', borderWidth: 0 }, // 底格透明，统一由 custom 绘制
-      yearLabel: { show: false },
-      monthLabel: { position: 'end', color: cssVar('--dim'), fontSize: 11, nameMap: 'cn',
-        formatter: (p) => p.nameMap || `${p.MM}月` },
-      dayLabel: { show: false },
-    },
-    series: [{
-      type: 'custom',
-      coordinateSystem: 'calendar',
-      renderItem: (params, api) => {
-        const p = api.coord(api.value(0)); // 单元格中心
-        const s = cell - gap;             // 可见正方形边长
-        // 此 ECharts 构建的 custom renderItem 不支持 roundRect（抛空错误），用 rect
-        return {
-          type: 'rect',
-          shape: { x: p[0] - s / 2, y: p[1] - s / 2, width: s, height: s },
-          style: { fill: colorOf(api.value(1)) },
-        };
-      },
-      data,
-    }],
-  }, true);
-  bindHeatTooltip(host, dayMap, cell);
-  // 底部图例色条
-  const legend = document.getElementById('heat-legend');
-  if (legend) {
-    legend.innerHTML = '<span>少</span>' +
-      [heatEmpty(), ...heatColors()].map(c => `<i style="background:${c}"></i>`).join('') +
-      '<span>多</span>';
-  }
-}
-
-document.getElementById('hm-d').addEventListener('click', () => setHeatMode('d'));
-document.getElementById('hm-w').addEventListener('click', () => setHeatMode('w'));
-document.getElementById('hm-c').addEventListener('click', () => setHeatMode('c'));
-// 容器宽度变化（拖侧栏等）时重算格子尺寸；只响应宽度变化，避免设置高度时自触发
-(() => {
-  const host = document.getElementById('ch-heat');
-  let lastW = 0;
-  new ResizeObserver(() => {
-    const w = host.clientWidth;
-    if (w && w !== lastW) {
-      lastW = w;
-      if (lastSummary) renderHeatmap(lastSummary.by_day_all);
-    }
-  }).observe(host);
-})();
-function setHeatMode(m) {
-  if (heatMode === m) return;
-  heatMode = m;
-  document.getElementById('hm-d').classList.toggle('on', m === 'd');
-  document.getElementById('hm-w').classList.toggle('on', m === 'w');
-  document.getElementById('hm-c').classList.toggle('on', m === 'c');
-  if (lastSummary) renderHeatmap(lastSummary.by_day_all);
-}
-
 function renderFeed(recent) {
   const host = document.getElementById('feed');
   if (!recent?.length) {
-    host.innerHTML = '<div class="empty-note">范围内无请求</div>';
+    host.innerHTML = '<div class="empty-note">范围内无用量记录</div>';
     return;
   }
   host.innerHTML = `<table>
-    <thead><tr><th>时间</th><th>设备</th><th>工具</th><th>模型</th><th>项目</th><th class="num">输入</th><th class="num">缓存读</th><th class="num">输出</th></tr></thead>
+    <thead><tr><th>时间</th><th>设备</th><th>工具</th><th>模型</th><th>项目</th><th class="num">输入</th><th class="num">缓存读</th><th class="num">缓存写</th><th class="num">输出</th></tr></thead>
     <tbody>${recent.map(e => `<tr>
       <td class="dim">${hhmm(e.ts)}</td>
       <td class="dim">${esc(lastSummary.devices?.find(d => d.id === e.device)?.label || '未归属')}</td>
@@ -1033,6 +898,7 @@ function renderFeed(recent) {
       <td class="dim">${esc(e.project) || '-'}</td>
       <td class="num">${fmt(e.input_tokens)}</td>
       <td class="num dim">${fmt(e.cached_input)}</td>
+      <td class="num dim">${fmt(e.cache_write)}</td>
       <td class="num">${fmt(e.output_tokens)}</td>
     </tr>`).join('')}</tbody></table>`;
 }
@@ -1063,6 +929,7 @@ document.getElementById('range').addEventListener('click', (ev) => {
   // 主题和 CSV 是独立动作，不能被当成时间范围或改变当前面板。
   if (btn.dataset.days === undefined) return;
   days = Number(btn.dataset.days);
+  toolsRequest++; speedRequest++;
   setTopView('overview');
   load();
 });
@@ -1245,9 +1112,9 @@ async function renderSpeed() {
   try {
     const res = await fetch(usageUrl('/api/speed', { days }, device));
     if (!res.ok) throw new Error(`服务返回 ${res.status}`);
-    const { models } = await res.json();
+    const { models, days: rangeDays } = await res.json();
     if (request !== speedRequest) return;
-    document.getElementById('speed-range').textContent = days ? `近 ${days} 天` : '全部';
+    document.getElementById('speed-range').textContent = rangeLabel(rangeDays);
     if (!models?.length) {
       host.innerHTML = '<div class="empty-note">所选范围内没有可测速的请求（需较新的 Claude Code / ccmr 或 Codex 日志）</div>';
       return;
@@ -1267,6 +1134,8 @@ async function renderSpeed() {
         <td class="num">${esc(approx(m, fmtDuration(m.p90_ms)))}</td>
       </tr>`).join('')}</tbody></table>`;
   } catch (err) {
-    if (request === speedRequest) host.innerHTML = `<div class="empty-note">测速数据加载失败：${esc(err.message)}</div>`;
+    if (request !== speedRequest) return;
+    document.getElementById('speed-range').textContent = '';
+    host.innerHTML = `<div class="empty-note">测速数据加载失败：${esc(err.message)}</div>`;
   }
 }

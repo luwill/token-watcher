@@ -96,7 +96,7 @@
       <div class="panel"><h2>逐日消耗</h2><div id="ch-density" class="chart density-chart"></div></div>
     </div>
     <div class="pair">
-      <div class="panel"><h2>按天花费（按模型堆叠，¥）</h2><div id="ch-costday" class="chart"></div></div>
+      <div class="panel"><h2>每日 API 等值估算（按模型堆叠，¥）</h2><div id="ch-costday" class="chart"></div></div>
       <div class="panel"><h2>模型 Top 10</h2><div id="ch-model" class="chart"></div></div>
     </div>
     <div class="pair">
@@ -110,8 +110,8 @@
       <div class="panel"><h2>工具分布</h2><div id="ch-tool" class="chart"></div></div>
     </div>
     <div class="pair">
-      <div class="panel"><h2>最近请求</h2><div class="feed" id="feed"></div></div>
-      <div class="panel"><h2>模型工具调用 <span class="dim" style="font-weight:400">近30天</span></h2><div id="ch-tools-act" class="chart"></div></div>
+      <div class="panel"><h2>最近用量记录</h2><div class="feed" id="feed"></div></div>
+      <div class="panel"><h2>模型工具调用 <span class="dim" style="font-weight:400" id="tools-range"></span></h2><div id="ch-tools-act" class="chart"></div></div>
     </div>
   </section>
 
@@ -123,8 +123,8 @@
   </section>
 
   <footer class="dim">
-    <div class="foot-src">数据源：Claude Code · ccmr · Codex · ZCode · dsh · WorkBuddy · Grok Build · Pi · OpenCode · <span title="Antigravity 优先读取日志中的真实 token 用量；旧日志缺少用量字段时，按完整上下文和字符估算。">Antigravity</span> · Kimi Code · Qoder · Cursor · 豆包 · <span title="豆包工作（桌面 App）的 Token 用量，读取其 IndexedDB 快照。">豆包工作</span></div>
-    <div>本地解析，实时监听 · 更新于 <span id="gen"></span></div>
+    <div class="foot-src">数据源 <span id="source-list"></span></div>
+    <div>本地解析，实时监听 · <span id="gen"></span></div>
   </footer>
 </main>
 

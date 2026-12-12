@@ -157,7 +157,7 @@ final class BarApp: NSObject, NSApplicationDelegate, UNUserNotificationCenterDel
     let menu = NSMenu()
     func add(_ title: String) { menu.addItem(NSMenuItem(title: title, action: nil, keyEquivalent: "")) }
     let s = summary
-    add(s.map { "今日 \($0.totals?.today_tokens.map(fmtTokens) ?? "--") tokens" } ?? "TokenMeter：服务未启动")
+    add(s.map { "今日 \($0.totals?.today_tokens.map(fmtTokens) ?? "--") tokens" } ?? "Token Watcher 服务未启动")
     if let all = s?.totals?.all_time_tokens {
       add("累计 \(fmtTokens(all)) tokens")
     }
