@@ -1,6 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
 import { existsSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { HOME, isOffline } from './config.js';
 import { normalizeModel } from './models.js';
@@ -158,7 +157,7 @@ export class CursorUsagePoller {
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const rows = parseCursorCsv(await res.text());
-      if (!rows.length) throw Object.assign(new Error('CSV 无可识别行（列名漂移？）'), { permanent: true });
+      if (!rows.length) throw new Error('CSV 无可识别行（列名漂移？）');
       let n = 0;
       for (const r of rows) {
         n += this.store.insertEvent({

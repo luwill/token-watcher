@@ -41,7 +41,12 @@ const WINDOW_LABELS = {
   'CREDIT_LIMIT:6': '每周',
 };
 
-const num = (v) => { const n = Number(v); return Number.isFinite(n) ? n : null; };
+function num(value) {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value !== 'string' || !value.trim()) return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
 
 /** 读 ~/.zcode/v2/config.json 里启用且带 key 的 coding-plan provider（个人版实测可用；team 版需要组织路由头，不猜） */
 export function zcodeQuotaTargets({ home = HOME } = {}) {
@@ -120,9 +125,10 @@ async function readMcpFromLog(path, nowMs) {
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i];
     if (!line.includes('官方 MCP 额度响应')) continue;
-    const tsMatch = line.match(/^\[(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})/);
+    const tsMatch = line.match(/^\[(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?/);
     if (!tsMatch) continue;
-    const ts = new Date(+tsMatch[1], +tsMatch[2] - 1, +tsMatch[3], +tsMatch[4], +tsMatch[5], +tsMatch[6]).getTime();
+    const ms = +(tsMatch[7] ?? '').padEnd(3, '0');
+    const ts = new Date(+tsMatch[1], +tsMatch[2] - 1, +tsMatch[3], +tsMatch[4], +tsMatch[5], +tsMatch[6], ms).getTime();
     if (nowMs - ts > MCP_MAX_AGE_MS || nowMs - ts < 0) return null; // 太旧：后面（更早的行）只会更旧
     const start = line.indexOf('{');
     if (start < 0) continue;
@@ -154,8 +160,12 @@ export async function readZcodeMcpUsage({ home = HOME, nowMs = Date.now() } = {}
 export function zcodeQuotaView(store, { maxAgeMs = 30 * 60_000 } = {}) {
   const q = store.getQuota(QUOTA_KEY);
   if (!q) return null;
-  const stale = Date.now() - q.ts > maxAgeMs;
-  return { ...q.data, ts: q.ts, stale, error: stale ? '快照已过期（凭证失效或长期离线）' : null };
+  const now = Date.now();
+  const stale = now - q.ts > maxAgeMs;
+  // 库中保留最新日志时间挡住迟到的旧值，面板只展示 6 小时内的本地配额。
+  const age = now - q.data.mcp?.ts;
+  const mcp = age >= 0 && age <= MCP_MAX_AGE_MS ? q.data.mcp : null;
+  return { ...q.data, mcp, ts: q.ts, stale, error: stale ? '快照已过期（凭证失效或长期离线）' : null };
 }
 
 export class ZcodeQuotaPoller {
@@ -173,12 +183,13 @@ export class ZcodeQuotaPoller {
   status() { return this._lastError ? { error: this._lastError } : null; }
 
   async poll() {
+    // 按发起时间排序，先发后到的慢请求不能覆盖稍后发起的快请求。
+    const startedAt = Date.now();
     // MCP 是本地日志，离线也读；积分窗口必须联网
     const mcp = await readZcodeMcpUsage(this.home ? { home: this.home } : {}).catch(() => null);
-    const prev = this.store.getQuota(QUOTA_KEY);
-    const targets = await zcodeQuotaTargets(this.home ? { home: this.home } : {});
     let data = null;
     if (!isOffline()) {
+      const targets = await zcodeQuotaTargets(this.home ? { home: this.home } : {});
       for (const t of targets) {
         try {
           data = await fetchZcodeQuota(t, this.fetchImpl ? { fetchImpl: this.fetchImpl } : {});
@@ -189,17 +200,8 @@ export class ZcodeQuotaPoller {
         }
       }
     }
-    // 网络失败但本地 MCP 日志新鲜：保留旧积分窗口、更新 MCP 部分，别整卡消失
-    const merged = data
-      ? { ...data, mcp }
-      : (prev && mcp ? { ...prev.data, mcp } : null);
-    if (merged && (data || mcp)) {
-      // 只有 MCP 更新时保留原 ts：快照陈旧度跟踪的是"积分窗口的拉取时间"，否则
-      // ZCode 一直开着（日志持续有新记录）会把过期的积分百分比永远刷成"新鲜"
-      this.store.saveQuota(QUOTA_KEY, data ? Date.now() : prev.ts, merged);
-      if (data) this._lastError = null;
-      if (this.onChange) this.onChange();
-    }
+    if (data) this._lastError = null;
+    if (this.store.saveZcodeQuota(startedAt, data, mcp)) this.onChange?.();
   }
 
   start() {

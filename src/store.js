@@ -349,6 +349,27 @@ export class Store {
     return row ? { ts: row.ts, data: JSON.parse(row.data) } : null;
   }
 
+  // 仅供 ZCode 轮询器使用。两种证据按各自时间戳前进，直接与写入时的行比较，
+  // 防止网络等待期间另一轮已写入的 MCP 或积分被旧结果覆盖。
+  saveZcodeQuota(ts, plan, mcp) {
+    if (plan) {
+      const result = this.db.prepare(`
+        INSERT INTO quota (tool, ts, data) VALUES ('zcode-plan', ?, ?)
+        ON CONFLICT(tool) DO UPDATE SET ts = excluded.ts,
+          data = CASE WHEN json_extract(quota.data, '$.mcp.ts') >= ?
+            THEN json_set(excluded.data, '$.mcp', json_extract(quota.data, '$.mcp'))
+            ELSE excluded.data END
+        WHERE excluded.ts > quota.ts`).run(ts, JSON.stringify({ ...plan, mcp }), mcp?.ts ?? 0);
+      if (result.changes) return true;
+    }
+    // 积分失败或已被更新的快照抢先写入时，仍可独立补入更新的本地日志。
+    if (!mcp) return false;
+    return this.db.prepare(`
+      UPDATE quota SET data = json_set(data, '$.mcp', json(?))
+      WHERE tool = 'zcode-plan' AND COALESCE(json_extract(data, '$.mcp.ts'), 0) < ?
+    `).run(JSON.stringify(mcp), mcp.ts).changes > 0;
+  }
+
   /** 权威值到位后补正按估算入账的事件（antigravity）：total 用库里的 output/reasoning 重算 */
   correctEventInput(dedupKey, input) {
     this._correctEventInput.run(input, input, dedupKey);
