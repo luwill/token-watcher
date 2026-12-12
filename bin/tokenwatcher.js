@@ -25,13 +25,13 @@
 import '../src/threadpool.js'; // 必须最先执行
 import { existsSync, renameSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { homedir } from 'node:os';
 import { parseArgs } from '../src/cliArgs.js';
 import { Store } from '../src/store.js';
-import { Scanner } from '../src/scanner.js';
+import { Scanner, scanOnce } from '../src/scanner.js';
 import { startServer } from '../src/server.js';
 import { BalancePoller } from '../src/balance.js';
-import { DB_PATH } from '../src/config.js';
+import { HOME, DATA_DIR, DB_PATH, applySourceConfig } from '../src/config.js';
+import { deviceDb } from '../src/devices.js';
 import { startStallWatchdog } from '../src/watchdog.js';
 
 const VERSION = JSON.parse(readFileSync(join(import.meta.dirname, '..', 'package.json'), 'utf8')).version;
@@ -76,12 +76,16 @@ const BANNER = `token-watcher v${VERSION}
 if (opts.version) { console.log(`token-watcher v${VERSION}`); process.exit(0); }
 if (opts.help) { console.log(BANNER); process.exit(0); }
 
-// 一次性迁移：旧 ~/.token-stats → ~/.tokenmeter
-const LEGACY = join(homedir(), '.token-stats');
-const NEWDIR = join(homedir(), '.tokenmeter');
-if (existsSync(LEGACY) && !existsSync(NEWDIR)) renameSync(LEGACY, NEWDIR);
-const LEGACY_DB = join(NEWDIR, 'token-stats.db');
-if (existsSync(LEGACY_DB) && !existsSync(DB_PATH)) renameSync(LEGACY_DB, DB_PATH);
+// 先迁移目录，避免 install-agent 创建 logs 或 extra-roots 写配置后挡住旧目录。
+// uninstall 仍按原目录优先级处理保留与清理。仅启动菜单栏、停用服务不触碰数据。
+const unsupportedInstall = cmd === 'install-agent' && process.platform !== 'darwin';
+if (cmd !== 'bar' && cmd !== 'uninstall-agent' && !unsupportedInstall) {
+  const legacyDir = join(HOME, '.token-stats');
+  if (existsSync(legacyDir) && !existsSync(DATA_DIR)) {
+    renameSync(legacyDir, DATA_DIR);
+    applySourceConfig();
+  }
+}
 
 const fmt = (n) => {
   if (n >= 1e9) return (n / 1e9).toFixed(2) + 'B';
@@ -125,20 +129,21 @@ if (cmd === 'extra-roots') {
   process.exit(ok ? 0 : 1);
 }
 
+// 只有用到 Store 的命令才迁移库名，已有新库时两份均保留。
+const legacyDb = join(DATA_DIR, 'token-stats.db');
+if (existsSync(legacyDb) && !existsSync(DB_PATH)) renameSync(legacyDb, DB_PATH);
 const store = new Store(DB_PATH);
 
 if (cmd === 'scan') {
-  const scanner = new Scanner(store, { log });
-  await scanner.scanAll();
+  await scanOnce(store, { log });
   for (const r of store.byTool()) {
     log(`${r.tool.padEnd(12)} ${String(r.n).padStart(6)} 次  in=${fmt(r.input)} cached=${fmt(r.cached)} cacheW=${fmt(r.cache_write)} out=${fmt(r.output)}  total=${fmt(r.total)}`);
   }
   store.close();
 } else if (cmd === 'today') {
-  const scanner = new Scanner(store, { log });
   // 扫描日志一律静默：--json 的 stdout 必须是纯 JSON（可管道给 jq），中文/人类模式也少噪音
-  await scanner.scanAll({ quiet: true });
-  const db = store.db;
+  await scanOnce(store, { log, quiet: true });
+  const db = deviceDb(store.db);
   const start = new Date(); start.setHours(0, 0, 0, 0);
   const today = db.prepare('SELECT SUM(total_tokens) t, COUNT(*) n FROM events WHERE ts >= ?').get(start.getTime());
   const byTool = db.prepare('SELECT tool, SUM(total_tokens) t, COUNT(*) n FROM events WHERE ts >= ? GROUP BY tool ORDER BY t DESC').all(start.getTime());
@@ -171,8 +176,9 @@ if (cmd === 'scan') {
   if ((opts.from || opts.to) && !(opts.from && opts.to)) { log('--from 与 --to 需成对使用（或改用 --day）'); store.close(); process.exit(1); }
 
   const { buildSessions, sessionsToCsv, attachGitOutcomes } = await import('../src/sessions.js');
-  let sessions = buildSessions(store.db, { day: opts.day, from: opts.from, to: opts.to });
-  if (opts.git) sessions = await attachGitOutcomes(store.db, sessions);
+  const db = deviceDb(store.db);
+  let sessions = buildSessions(db, { day: opts.day, from: opts.from, to: opts.to });
+  if (opts.git) sessions = await attachGitOutcomes(db, sessions);
 
   const format = opts.csv ? 'csv' : 'json';
   const content = format === 'csv' ? sessionsToCsv(sessions) : JSON.stringify({
@@ -194,12 +200,12 @@ if (cmd === 'scan') {
   const { buildWrapped, renderWrapped } = await import('../src/wrapped.js');
   const year = Number.isInteger(opts.year) && opts.year > 2000 && opts.year < 2100
     ? opts.year : new Date().getFullYear();
-  const w = buildWrapped(store.db, year);
+  const w = buildWrapped(deviceDb(store.db), year);
   console.log(opts.json ? JSON.stringify(w, null, 2) : renderWrapped(w));
   store.close();
 } else if (cmd === 'roi') {
   const { computeRoi } = await import('../src/roi.js');
-  const r = await computeRoi(store.db);
+  const r = await computeRoi(deviceDb(store.db));
   if (opts.json) {
     console.log(JSON.stringify(r, null, 2));
   } else if (!r.configured) {

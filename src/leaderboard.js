@@ -1,4 +1,4 @@
-import { isOffline } from './config.js';
+import { isOffline, SOURCES } from './config.js';
 import { netFetch } from './netGate.js';
 import { computeRoi } from './roi.js';
 
@@ -168,6 +168,7 @@ export async function buildLeaderboardReport(store, { now = Date.now(), roiFn = 
     if (roi?.configured) {
       let api = 0, paid = 0;
       for (const e of roi.entries || []) {
+        if (SOURCES.some(s => s.localOnly && s.tool === e.tool)) continue;
         // 只合计比值有意义的条目：全缺价的 API 等值是"未知"而非 0，积分制工具没有牌价可折，
         // 两者掺进来都只加月费不加等值，把公开比值压低
         if (e.paid_cny != null && e.price_missing !== 'all' && e.credits == null) { api += e.api_cny || 0; paid += e.paid_cny; }

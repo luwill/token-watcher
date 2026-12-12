@@ -1,6 +1,7 @@
 import { basename } from 'node:path';
 import { normalizeModel } from '../models.js';
 import { decompressZstd } from '../zstd.js';
+import { responseTrace } from '../localRequests.js';
 
 /**
  * dsh（DeepSeek Harness）采集器：~/.dsh/sessions 下 zstd 压缩的会话快照。
@@ -27,6 +28,7 @@ export async function collectDshFile(store, { path, fileId }) {
   const requests = new Map();
   let model = null;
   let project = null;
+  let header = null;
 
   const record = (rec, u, legacyKey, recModel) => {
     if (!u || !Number.isFinite(rec.time)) return;
@@ -58,16 +60,27 @@ export async function collectDshFile(store, { path, fileId }) {
       total_tokens: total,
       dedup_key: dedupKey,
     };
-    const prev = requests.get(dedupKey);
-    const legacyKeys = prev?.legacyKeys ?? new Set();
+    const source = rec.data.message?.source ?? rec.data.chunk?.source;
+    const sameRequest = identified && turn === header?.turn && step === header.step;
+    const provider = source?.provider ?? (sameRequest ? header.provider : null);
+    if (provider === 'local-codex') {
+      event.trace_id = responseTrace(source?.responseId ?? source?.response_id ??
+        rec.data.responseId ?? rec.data.response_id) ?? 'dsh:unverified';
+    }
+    const group = requests.get(dedupKey) ?? { legacyKeys: new Set() };
     // 第二个是 PR #1 合并前的请求键（不含输入用量），只有跑过那个分支的库里才有
-    if (identified) legacyKeys.add(legacyKey).add(`dsh:request:${fileId}:${turn}:${step}`);
+    if (identified) group.legacyKeys.add(legacyKey).add(`dsh:request:${fileId}:${turn}:${step}`);
     // 与 Store 的流式补齐规则一致：保留更完整的输出。用量相同时优先完整消息，
     // 因为它还携带逐请求模型；保留所有旧键，迁移时才能同时清掉 chunk/message。
-    if (!prev || output > prev.event.output_tokens ||
-        (output === prev.event.output_tokens && rec.type === 'assistant/message')) {
-      requests.set(dedupKey, { event, legacyKeys });
+    const better = prev => !prev || output > prev.output_tokens ||
+      (output === prev.output_tokens && rec.type === 'assistant/message');
+    if (better(group.event)) group.event = event;
+    // 同一轮重试可能有完全相同的输入。仅显式且不同的响应 ID 可拆分原来的请求组。
+    if (event.trace_id?.startsWith('local-codex:')) {
+      group.responses ??= new Map();
+      if (better(group.responses.get(event.trace_id))) group.responses.set(event.trace_id, event);
     }
+    requests.set(dedupKey, group);
   };
 
   for (const line of text.split('\n')) {
@@ -80,6 +93,8 @@ export async function collectDshFile(store, { path, fileId }) {
       continue;
     }
     if (rec.type === 'request/header') {
+      // 只有 turn/step 明确对应时才使用头部提供方，不从上一个请求推测。
+      header = { turn: rec.data?.turn, step: rec.data?.step, provider: rec.data?.header?.config?.provider };
       model = rec.data?.header?.config?.model ?? model;
       continue;
     }
@@ -94,8 +109,12 @@ export async function collectDshFile(store, { path, fileId }) {
         `dsh:${fileId}:${rec.seq}:${rec.data?.turn ?? ''}:${rec.data?.step ?? ''}`);
     }
   }
-  for (const { event, legacyKeys } of requests.values()) {
-    inserted += store.insertDshEvent(event, legacyKeys);
+  for (const { event, legacyKeys, responses } of requests.values()) {
+    if (responses?.size > 1) {
+      // 旧版聚合行保留最大输出，优先让对应的完整记录认领原键。
+      const attempts = [...responses.values()].sort((a, b) => b.output_tokens - a.output_tokens);
+      attempts.forEach((e, i) => { inserted += store.insertDshEvent(e, i ? [] : legacyKeys); });
+    } else inserted += store.insertDshEvent(event, legacyKeys);
   }
   return { inserted };
 }

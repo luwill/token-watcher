@@ -22,7 +22,10 @@
 
 export const CACHE_DB = Symbol('history database');
 export const CACHE_SCOPE = Symbol('history scope');
+export const CACHE_LOCAL_DB = Symbol('local usage database');
 const caches = new WeakMap(); // DatabaseSync → { boundary, version, entries }
+// API 允许自选天数。限制日期窗口和设备组合的缓存数量，避免常驻进程一直保留旧窗口。
+const MAX_ENTRIES = 96;
 
 /** 本连接是否处于事务中。db.isTransaction 自 Node 22.16 起才有，更早版本用 BEGIN 试探 */
 function inTransaction(db) {
@@ -51,14 +54,7 @@ function install(db) {
       BEGIN UPDATE tw_history_guard SET dirty = 1; END;`);
 }
 
-/**
- * 取 key 对应的历史聚合；缓存失效时整体清空，按需调用 compute(boundary) 重算。
- * compute 只能读 ts < boundary 的行。
- */
-export function cachedHistory(db, key, boundary, compute) {
-  key = JSON.stringify([db[CACHE_SCOPE] || 'all', key]);
-  db = db[CACHE_DB] || db;
-  if (inTransaction(db)) return compute(boundary);
+function historyEntries(db, boundary) {
   let c = caches.get(db);
   if (!c) {
     install(db);
@@ -73,8 +69,23 @@ export function cachedHistory(db, key, boundary, compute) {
     db.prepare('INSERT INTO temp.tw_history_guard (boundary, dirty) VALUES (?, 0)').run(boundary);
     c.boundary = boundary;
     c.version = version;
-    c.entries.clear();
+    c.entries = new Map();
   }
-  if (!c.entries.has(key)) c.entries.set(key, compute(boundary));
-  return c.entries.get(key);
+  return c.entries;
+}
+
+/** A local display aggregate depends on both databases' history; today's appends keep it warm. */
+export function cachedHistory(db, key, boundary, compute) {
+  key = JSON.stringify([db[CACHE_SCOPE] || 'all', key]);
+  const local = db[CACHE_LOCAL_DB];
+  db = db[CACHE_DB] || db;
+  if (inTransaction(db) || (local && inTransaction(local))) return compute(boundary);
+  const entries = historyEntries(db, boundary);
+  const localEntries = local && historyEntries(local, boundary);
+  const cached = entries.get(key);
+  if (cached && cached.localEntries === localEntries) return cached.value;
+  const value = compute(boundary);
+  if (!cached && entries.size >= MAX_ENTRIES) entries.delete(entries.keys().next().value);
+  entries.set(key, { localEntries, value });
+  return value;
 }

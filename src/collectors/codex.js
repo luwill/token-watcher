@@ -3,6 +3,8 @@ import { readLinesFrom } from './lines.js';
 import { normalizeModel } from '../models.js';
 import { quotaFromRateLimits } from '../codexQuota.js';
 import { nextUsage, usageSnapshot } from '../codexUsage.js';
+import { codexRewriteKeys, hasCodexHistory } from '../codexKeys.js';
+import { responseTrace } from '../localRequests.js';
 import { decompressZstdLines } from '../zstd.js';
 import { MAX_DURATION_MS } from '../speed.js';
 
@@ -63,31 +65,49 @@ function inReplay(st, ts) {
   return false;
 }
 
-export async function collectCodexFile(store, { path, fileId, offset, state, version }) {
+export async function collectCodexFile(store, { path, fileId, offset, state, version, rewritten, checkHistory }) {
   const compressed = /\.jsonl\.(?:zst|zstd)$/i.test(path);
   let st = state ?? { model: null, heads: [], project: null, seq: 0, parent: null };
   st._v = version; // 版本戳：避免常驻服务每轮全量重扫
   let inserted = 0;
-  // 从头重扫（首次见到、采集器升级）：先清掉这个文件按旧规则入库的行再重建。
-  // 与本次采集同在扫描器的一个事务里，解析失败会一并回滚。
-  if (!state && offset === 0) store.dropStaleCodexRows(fileId, path, version);
+  // 初见路径只按文件名查一次索引。已入账的同名旧副本可能更完整，保留历史并逐请求核对。
+  if (rewritten || (checkHistory && hasCodexHistory(store.db, fileId))) st.rewritten = true;
+  // 旧计量规则升级或普通压缩快照替换仍按原规则重建，与文件写入同一事务。
+  else if (!checkHistory && !state && offset === 0) store.dropStaleCodexRows(fileId, path, version);
+  const rewriteKey = st.rewritten ? codexRewriteKeys(store.db, fileId, st) : null;
 
-  const insert = (ts, d, sessionId, dedupKey) => store.insertEvent({
-    ts,
-    tool: 'codex',
-    model: st.model,
-    session_id: sessionId || fileId,
-    project: st.project,
-    input_tokens: Math.max(d.i - d.c, 0), // 新输入 = input - 缓存命中
-    cached_input: Math.max(d.c, 0),
-    cache_write: Math.max(d.w, 0),
-    output_tokens: Math.max(d.o, 0),
-    reasoning_tokens: Math.max(d.r, 0),
-    total_tokens: d.i > 0 ? d.i + d.o : Math.max(d.tt, 0),
-    dedup_key: dedupKey,
-  });
+  const insert = (ts, d, sessionId, dedupKey, timing, responseId) => {
+    const cached = Math.max(d.c, 0);
+    const write = Math.max(d.w, 0);
+    const output = Math.max(d.o, 0);
+    // 标准输入已含缓存。只有上游总数明确多出写入量时，才把写入视为另列。
+    const separateWrite = write > 0 && d.tt === d.i + output + write;
+    const fresh = Math.max(0, d.i - cached - (separateWrite ? 0 : write));
+    const parts = fresh + cached + write + output;
+    const event = {
+      ts,
+      tool: 'codex',
+      model: st.model,
+      session_id: sessionId || fileId,
+      project: st.project,
+      input_tokens: fresh,
+      cached_input: cached,
+      cache_write: write,
+      output_tokens: output,
+      reasoning_tokens: Math.max(d.r, 0),
+      total_tokens: d.i > 0 ? parts : Math.max(d.tt, parts),
+      dedup_key: dedupKey,
+    };
+    if (responseId) event.trace_id = responseTrace(responseId);
+    if (rewriteKey && !dedupKey.startsWith('codex:resp:')) event.dedup_key = rewriteKey(event);
+    const added = store.insertEvent(event);
+    const ms = timing ? timing.end - timing.start : NaN;
+    if (ms > 0 && ms <= MAX_DURATION_MS) store.noteDuration('codex', event.dedup_key, ms);
+    return added;
+  };
 
   const processLine = (line) => {
+    const previous = st.record;
     // 刚记下的用量记录是不是压缩调用，只看紧跟的这一行
     if (st.record && !st.record.compacted) {
       if (line.includes('"type":"compacted"')) { st.record.compacted = true; return; }
@@ -166,7 +186,7 @@ export async function collectCodexFile(store, { path, fileId, offset, state, ver
       if (replayed) return;
       if (!d) {
         // 累计值没动又紧跟压缩记录：这次请求只在记录里。response_id 全局唯一，重扫与副本都幂等
-        if (compaction) inserted += insert(compaction.ts, compaction.usage, compaction.sid, `codex:resp:${compaction.id}`);
+        if (compaction) inserted += insert(compaction.ts, compaction.usage, compaction.sid, `codex:resp:${compaction.id}`, null, compaction.id);
         return;
       }
       if (d.i <= 0 && d.o <= 0 && d.tt <= 0) return; // 无新用量
@@ -174,9 +194,11 @@ export async function collectCodexFile(store, { path, fileId, offset, state, ver
       st.seq++;
       // 文件内单调序号，重放幂等
       const key = `codex:${path}:${st.seq}`;
-      inserted += insert(ts, d, payload.session_id, key);
-      const ms = timing ? timing.end - timing.start : NaN;
-      if (ms > 0 && ms <= MAX_DURATION_MS) store.noteDuration('codex', key, ms);
+      // 不能把更早一轮的响应 ID 绑定到这次使用量。相邻的原始记录须与本次分项完全一致。
+      const adjacent = previous?.usage && !previous.compacted &&
+        (!previous.sid || !payload.session_id || previous.sid === payload.session_id) &&
+        Object.keys(previous.usage).every(k => previous.usage[k] === d[k]);
+      inserted += insert(ts, d, payload.session_id, key, timing, payload.response_id ?? (adjacent ? previous.id : null));
     }
   };
 

@@ -39,6 +39,10 @@ export function projectUsage(tool, record, identity) {
     const usage = counts(msg.usage, CLAUDE_COUNTS);
     const model = modelId(msg.model);
     if (!usage || !model || msg.model === '<synthetic>') return null;
+    const hour = msg.usage?.cache_creation?.ephemeral_1h_input_tokens;
+    if (Number.isSafeInteger(hour) && hour > 0 && hour <= usage.cache_creation_input_tokens) {
+      usage.cache_creation = { ephemeral_1h_input_tokens: hour };
+    }
     const thinking = msg.usage?.output_tokens_details?.thinking_tokens;
     if (Number.isSafeInteger(thinking) && thinking >= 0) usage.output_tokens_details = { thinking_tokens: thinking };
     const out = { type: 'assistant', timestamp,
@@ -138,7 +142,8 @@ export async function exportUsage({ home = homedir(), output = join(home, '.toke
     if (!source.endsWith('.jsonl')) { unsupported++; continue; }
     const stem = basename(source, '.jsonl');
     const identity = root.tool === 'codex' ? (stem.match(/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i)?.[0] || stem) : source;
-    const id = maskedId(root.tool === 'codex' ? 'codex-session' : 'claude-file', identity);
+    // 新时长字段会改变旧 JSONL 的字节前缀。新文件从头导出，消息 ID 保持稳定以便接收端补齐旧行。
+    const id = maskedId(root.tool === 'codex' ? 'codex-session' : 'claude-file-v2', identity);
     const relative = `${root.bucket}/usage-${id}.jsonl`;
     const destination = join(output, 'usage', relative);
     const info = statSync(source);

@@ -8,6 +8,12 @@ import { MAX_DURATION_MS } from '../speed.js';
 const MAX_PENDING_REQUESTS = 200;
 /** api-request 行带完整请求参数（可达数 MB），只在行首这一段里取 id 与时间，不整行 JSON.parse */
 const API_REQUEST_HEAD = 1024;
+
+// 1h 是 cache_creation_input_tokens 的子集，拆价时才从总写入量中扣除。
+export function cacheWrite1h(usage) {
+  const count = usage.cache_creation?.ephemeral_1h_input_tokens;
+  return Number.isSafeInteger(count) && count > 0 && count <= usage.cache_creation_input_tokens ? count : 0;
+}
 const API_REQUEST_ID = /"id":"([^"]+)"/;
 const API_REQUEST_TS = /"timestamp":"([^"]+)"/;
 
@@ -84,6 +90,7 @@ export async function collectClaudeFile(store, { tool, path, fileId, offset, sta
       input_tokens: input,
       cached_input: cached,
       cache_write: cacheWrite,
+      cache_write_1h: cacheWrite1h(usage),
       output_tokens: output,
       reasoning_tokens: reasoning,
       total_tokens: total,

@@ -26,7 +26,6 @@ export function qoderModelOf(raw) {
 
 export async function collectQoderFile(store, { tool, path, fileId, offset }) {
   let inserted = 0;
-  let credits = 0;
   let project = null;
 
   const { newOffset } = await readLinesFrom(path, offset, (line) => {
@@ -48,9 +47,9 @@ export async function collectQoderFile(store, { tool, path, fileId, offset }) {
     // 积分账本：credits 为实耗（折后），original_credits 为折前；无 credits 字段的部署跳过
     const cr = Number(usage.credits ?? 0);
     if (Number.isFinite(cr) && cr > 0) {
-      credits += store.insertCredit({
+      store.insertCredit({
         ts, tool, amount: cr, dedup_key: `qoder-credit:${msg.id}`,
-      }) ? cr : 0;
+      });
     }
 
     const input = usage.input_tokens || 0;
@@ -75,5 +74,5 @@ export async function collectQoderFile(store, { tool, path, fileId, offset }) {
     });
   });
 
-  return { newOffset, inserted, credits, state: { _v: 1 } };
+  return { newOffset, inserted, state: { _v: 1 } };
 }

@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
+import { mock } from 'node:test';
 import { appendFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { HOME, SOURCES } from '../src/config.js';
 import { Store } from '../src/store.js';
 import { Scanner } from '../src/scanner.js';
+import { SETTLE_MS } from '../src/collectors/ccmrUsage.js';
 import { computeHealth } from '../src/server.js';
 
 /**
@@ -93,7 +95,7 @@ export async function testCcmrGateway(ok) {
       health?.gateway_supplement?.n === 3 && health?.gateway_supplement?.t === 3037 + 60 + 707,
       JSON.stringify(health?.gateway_supplement));
     ok('游标行带首行指纹与版本戳（不触发每轮全量重读）',
-      /"head":"\{.*"_v":1/.test(one('SELECT state_json s FROM files WHERE path = ?', journal)?.s ?? ''));
+      /"head":"\{.*"_v":2/.test(one('SELECT state_json s FROM files WHERE path = ?', journal)?.s ?? ''));
 
     // 结算窗口：刚结束的条目先不入库，游标停在它之前
     const e8 = entry({ message_id: 'm8', ts_end: iso(now - 2000),
@@ -162,6 +164,19 @@ export async function testCcmrGateway(ok) {
     await scanner.scanAll();
     ok('usage 全 0 的条目不计', total().n === rotated.n + added, JSON.stringify(total()));
 
+    appendFileSync(transcriptFile, transcriptLine('partial', 10, 20, 0));
+    const full = id => entry({ message_id: id, usage: { input_tokens: 10, cache_read_input_tokens: 20, output_tokens: 55 } });
+    appendFileSync(journal, lines(full('partial'), full('late')));
+    await scanner.scanAll();
+    appendFileSync(transcriptFile, transcriptLine('late', 10, 20, 0));
+    await scanner.scanAll();
+    const repaired = q("SELECT * FROM events WHERE dedup_key IN ('ccmr:partial:', 'ccmr:late:')");
+    ok('先到和迟到的 transcript 都保留网关完整用量与会话归属',
+      repaired.length === 2 && repaired.every(e => e.total_tokens === 85 && e.output_tokens === 55 &&
+        e.session_id === 's-ccmr') && gateway().n === 5 + added, JSON.stringify(repaired));
+    await scanner.scanAll();
+    ok('重扫不会重复补记完整网关响应', total().n === rotated.n + added + 2);
+
     rmSync(journal);
     await scanner.scanAll();
     ok('日志被删只清游标行，历史补记保留',
@@ -182,6 +197,38 @@ export async function testCcmrGateway(ok) {
       q("SELECT dedup_key k FROM events WHERE dedup_key >= 'ccmr-gateway:m-early:' AND dedup_key < 'ccmr-gateway:m-early;'")
         .map(r => r.k).join() === 'ccmr-gateway:m-early:22222222-2222-4222-8222-222222222222');
     ok('没有 transcript 事件时什么都不撤', store.reclaimCcmrGatewayEvents('m-none') === 0 && gateway().n === 6 + added);
+
+    // 两份日志最后一行都没到结算时间。文件不再写入，也没有手动补扫或 60 秒轮询。
+    const other = join(root, 'other.jsonl');
+    const pending = (id, age) => lines(entry({ message_id: id, ts_end: iso(now - age) }));
+    writeFileSync(journal, pending('later', 1000));
+    writeFileSync(other, pending('sooner', 6000));
+    SOURCES.push({ ...source, roots: [], usageLog: other });
+    const atStart = total().n;
+    const scan = scanner.scanAll.bind(scanner);
+    let scheduled;
+    mock.timers.enable({ apis: ['setTimeout'] });
+    try {
+      await scan();
+      scanner.scanAll = opts => (scheduled = scan(opts));
+      const advance = ms => { now += ms; mock.timers.tick(ms); };
+      advance(SETTLE_MS - 6000);
+      ok('结算窗结束前不提前补记', !scheduled && total().n === atStart);
+      advance(250); // 结算宽限
+      advance(800); // 复用文件变动扫描的防抖
+      await scheduled;
+      ok('不再写入也会按最早到期的网关记录自动重扫',
+        scheduled && total().n === atStart + 1 && cursor() === 0 && store.getFile(other).offset > 0);
+      scheduled = null;
+      ok('尚未到期的另一份日志继续等待结算', !!scanner._settleTimer);
+      scanner.stop();
+      advance(SETTLE_MS);
+      advance(800);
+      ok('停止后取消待结算重扫', !scheduled && total().n === atStart + 1);
+    } finally {
+      scanner.stop();
+      mock.timers.reset();
+    }
   } finally {
     SOURCES.splice(0, SOURCES.length, ...saved);
     scanner.stop();

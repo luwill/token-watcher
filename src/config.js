@@ -50,7 +50,7 @@ export const SOURCES = [
     collector: 'claude',
     // v3: Cowork discovery/audit fallback and cross-format message identity
     // v4: 测速——配对 api-request 与回复，补记 duration_ms；升版让存量会话重扫回填耗时
-    version: 4,
+    version: 5, // 补记 Claude 1 小时缓存写入的分项
     match: matchClaudeFile,
     descend: descendClaudeDir,
     subscription: true,
@@ -64,7 +64,7 @@ export const SOURCES = [
     // v3: 网关不写 requestId，一次响应的多个 content block 塌成同一 dedup_key，
     // 输出曾被钉死在首个分片的 0；修复后需全量重扫补正存量行
     // v4: 测速——同 claude-code，回填 duration_ms
-    version: 4,
+    version: 5, // 补记兼容接口的 1 小时缓存写入
     apiBilled: true, // 路由器用你自己的各厂商 API key，用量计入余额对账
     // ccmr ≥ 1.29.0 的网关逐请求用量日志（src/collectors/ccmrUsage.js）。transcript 只落盘
     // Claude Code 采纳的响应，厂商计费却含被放弃、超时和没落盘的请求——差额按 message.id 对账后从这里补。
@@ -79,7 +79,7 @@ export const SOURCES = [
     // v4: 子代理/分叉文件开头重放的父会话历史不再计入；单次用量改取 last_token_usage。
     // v5: 识别 .jsonl.zst/.jsonl.zstd 快照；路径后缀归一后与普通及归档副本共用去重键。
     // v6: 测速——按触发事件推算请求起点，补记 duration_ms（近似值）
-    version: 6,
+    version: 8, // v7 拆分缓存写；v8 为 DSH 对账补记可校验的响应摘要，保留原键
     match: (name) => name.endsWith('.jsonl') || name.endsWith('.jsonl.zst') || name.endsWith('.jsonl.zstd'),
     subscription: true,
   },
@@ -89,7 +89,7 @@ export const SOURCES = [
     roots: [join(HOME, '.zcode/cli/db/db.sqlite')],
     kind: 'sqlite',
     collector: 'zcode',
-    version: 2, // v2: 提取 tool_usage
+    version: 3, // 多库的工具调用补上会话、时间、名称摘要，重读核对旧键
     subscription: true,
   },
   {
@@ -104,7 +104,7 @@ export const SOURCES = [
     //     假象写进了库。仅修解压不会回头重读——从 1.4.1 升级上来的用户游标都被
     //     污染了，必须靠升版强制全量重扫才能补回。
     // v4: chunk/message 与新旧快照按 session + turn + step 去重；重扫迁移旧行键。
-    version: 4,
+    version: 5, // 对本地 Codex 包装仅按显式响应身份和分项对账
     apiBilled: true, // 与 ccmr 花的是同一个 DeepSeek 账户
   },
   {
@@ -139,7 +139,7 @@ export const SOURCES = [
     roots: opencodeDbPaths(),
     kind: 'sqlite',
     collector: 'opencode',
-    version: 2, // v2: message 改按 time_updated 增量（rowid 水位漏掉"先插后改"的消息），重扫补回
+    version: 3, // 时间与行号水位均核对边界身份，补回删插之间未扫描的 part
   },
   {
     tool: 'antigravity',
@@ -160,7 +160,7 @@ export const SOURCES = [
     roots: [join(HOME, '.kimi-code', 'sessions')],
     kind: 'jsonl',
     collector: 'kimi',
-    version: 1,
+    version: 2, // 旧版把 agents 目录误当成会话名，按原 UUID 重扫修正
     match: (name) => name === 'wire.jsonl',
     subscription: true,
   },
@@ -187,9 +187,9 @@ export const SOURCES = [
     kind: 'leveldb',
     collector: 'doubao',
     // v2: 去重键补上 cwu 摘要——同一条回复的 context_window_usage 随任务阶段变化，每个不同元组
-    //     就是一次请求的输入上下文，v1 按 message_id 收成一条会少算；升版全量重扫并清掉 v1 行。
+    //     就是一次请求的输入上下文，v1 按 message_id 收成一条会少算。
     //     同批把 root 放宽到 App 目录覆盖多 profile。
-    version: 2,
+    version: 3, // 保持 v2 键，重读时只迁移能核对的旧行
     subscription: true,
   },
   {
@@ -200,7 +200,7 @@ export const SOURCES = [
     roots: [join(HOME, 'Library', 'Application Support', 'DoubaoWork')],
     kind: 'leveldb',
     collector: 'doubao',
-    version: 2, // 与 doubao 同步：v2 去重键补 cwu 摘要 + root 放宽到 App 目录
+    version: 3, // 与 doubao 同步，保留源记录已不可用的历史
     subscription: true,
   },
   {
@@ -222,7 +222,7 @@ export const SOURCES = [
     roots: [join(HOME, '.hermes/state.db')],
     kind: 'sqlite',
     collector: 'hermes',
-    version: 1,
+    version: 2, // 多库的工具调用补上会话、时间、名称摘要，重读核对旧键
     watchRecursive: false, // ~/.hermes 顶层含 venv/缓存等数 GB 内容，只监听直接子项（-wal 在内）
   },
 ];
@@ -275,7 +275,12 @@ function applyExtraRoots(sources) {
     }
   }
 }
-applyExtraRoots(SOURCES);
+
+/** 模块导入时加载。仅当 CLI 随后迁入旧目录时，再补读此前不存在的配置。 */
+export function applySourceConfig() {
+  applyExtraRoots(SOURCES);
+}
+applySourceConfig();
 /**
  * 默认端口可用 TOKENMETER_PORT 覆盖（写进 LaunchAgent / 容器 / 测试环境时免 --port）。
  * serve 在"未显式指定 --port"时遇占用会自动向后尝试（见 bin/tokenwatcher.js）。

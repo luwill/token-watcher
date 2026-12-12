@@ -187,6 +187,7 @@ const dk = (tool, conv, msg, cwu = CWU_DEFAULT) => `${tool}:${conv}:${msg}:${sha
 
 export async function testDoubaoLeveldb(ok) {
   const dir = mkdtempSync(join(tmpdir(), 'doubao-leveldb-'));
+  const source = SOURCES.find(s => s.tool === 'doubaowork');
   const db = join(dir, 'usage.db');
   const store = new Store(db);
   const collect = async (path, tool = 'doubao') => {
@@ -416,10 +417,7 @@ export async function testDoubaoLeveldb(ok) {
     {
       const originals = SOURCES.slice();
       try {
-        SOURCES.splice(0, SOURCES.length, {
-          tool: 'doubaowork', label: '豆包工作', collector: 'doubao', version: 2, kind: 'leveldb',
-          roots: [join(dir, 'fixture')],
-        });
+        SOURCES.splice(0, SOURCES.length, { ...source, roots: [join(dir, 'fixture')] });
         const scanner = new Scanner(store);
         await scanner.scanAll({ quiet: true });
         const first = store.byTool().reduce((a, r) => a + r.total, 0);
@@ -428,7 +426,7 @@ export async function testDoubaoLeveldb(ok) {
       } finally { SOURCES.splice(0, SOURCES.length, ...originals); }
     }
 
-    /* ---------- v1→v2 升版清旧行 + 多 profile（root = App 目录） ---------- */
+    /* ---------- v1→v2 按已观测的回复迁移 + 多 profile（root = App 目录） ---------- */
     {
       const store2 = new Store(join(dir, 'migrate.db'));
       const appDir = join(dir, 'app', 'DoubaoWork');
@@ -447,27 +445,89 @@ export async function testDoubaoLeveldb(ok) {
       }));
       put('Profile 2', stateTree({ c: { extra: extra({ message_id: 'p2-1', conversation_id: 'conv-p2' }) } }));
       // 模拟升级前的库：v1 键旧行 + files 行 state._v=1（版本落后本身就会强制全量重扫）
-      store2.insertEvent({ ts: 1.7e12, tool: 'doubaowork', model: 'doubao-model-38', session_id: 'conv-mig', project: null,
+      const old = { ts: 1.7e12, tool: 'doubaowork', model: 'doubao-model-38', session_id: 'conv-mig', project: null,
         input_tokens: 17000, cached_input: 0, cache_write: 0, output_tokens: 0, reasoning_tokens: 0, total_tokens: 17000,
-        dedup_key: 'doubaowork:conv-mig:mig-1' });
+        dedup_key: 'doubaowork:conv-mig:mig-1' };
+      store2.insertEvent(old);
+      const lost = 'doubaowork:conv-mig:missing';
+      store2.insertEvent({ ...old, dedup_key: lost });
+      const find = key => store2.db.prepare('SELECT * FROM events WHERE dedup_key = ?').get(key);
+      const oldId = find(old.dedup_key).id;
       store2.saveFile({ path: defPath, tool: 'doubaowork', session_id: '000001.ldb', size: 1, mtime_ms: 1, offset: 0, state_json: JSON.stringify({ _v: 1 }) });
       const originals = SOURCES.slice();
       try {
-        SOURCES.splice(0, SOURCES.length, { tool: 'doubaowork', label: '豆包工作', collector: 'doubao', version: 2, kind: 'leveldb', roots: [appDir] });
+        SOURCES.splice(0, SOURCES.length, { ...source, roots: [appDir] });
         const scanner = new Scanner(store2);
+        const save = store2.saveFile;
+        store2.saveFile = function (file) {
+          if (file.path === defPath) throw new Error('synthetic cursor failure');
+          save.call(this, file);
+        };
+        try {
+          const first = await scanner.scanAll({ quiet: true });
+          ok('回滚的文件不计入本轮新增数', first.inserted === 1, JSON.stringify(first));
+        }
+        finally { store2.saveFile = save; }
+        ok('游标失败时回滚同文件的键变更，另一配置档正常入账且不会清除它',
+          scanner.stats.doubaowork.parse_errors === 1 && find(old.dedup_key)?.id === oldId &&
+          !find(dk('doubaowork', 'conv-mig', 'mig-1')) && find(dk('doubaowork', 'conv-p2', 'p2-1')) &&
+          JSON.parse(store2.getFile(defPath).state_json)._v === 1);
         await scanner.scanAll({ quiet: true });
         const keysOf = () => store2.db.prepare("SELECT dedup_key FROM events WHERE tool='doubaowork' ORDER BY dedup_key").all().map(r => r.dedup_key);
         const keys = keysOf();
-        ok('升版重扫清掉 v1 键旧行', !keys.includes('doubaowork:conv-mig:mig-1'), JSON.stringify(keys));
+        ok('重试时仅原地升级能被新元组证实的旧键', !keys.includes(old.dedup_key) &&
+          find(dk('doubaowork', 'conv-mig', 'mig-1'))?.id === oldId, JSON.stringify(keys));
         ok('同回复两阶段各成一条（v1 少算的补回）',
           keys.includes(dk('doubaowork', 'conv-mig', 'mig-1')) && keys.includes(dk('doubaowork', 'conv-mig', 'mig-1', CWU_B)), JSON.stringify(keys));
         ok('root=App 目录时 Profile 2 的 store 也被采到', keys.includes(dk('doubaowork', 'conv-p2', 'p2-1')), JSON.stringify(keys));
-        ok('v2 重扫后恰 3 条', keys.length === 3, JSON.stringify(keys));
-        ok('files 行升到 _v 2', JSON.parse(store2.getFile(defPath).state_json)._v === 2);
+        ok('三条新格式记录和一条已失去来源的旧记录均保留', keys.length === 4 && find(lost)?.total_tokens === 17000);
+        const { runDoctor } = await import('../src/doctor.js');
+        const report = [];
+        await runDoctor(store2, scanner.stats, { log: line => report.push(line) });
+        ok('体检仅报告未迁移的三段旧键数，不暴露消息标识',
+          report.some(line => line.includes('doubaowork 保留 1 条三段旧键')) && !report.join('\n').includes(lost));
+        ok('files 行升到当前版本', JSON.parse(store2.getFile(defPath).state_json)._v === source.version);
         const total = store2.byTool().find(r => r.tool === 'doubaowork')?.total;
         await scanner.scanAll({ quiet: true });
-        ok('v2 再扫幂等（清旧行对 v2 行无副作用）',
-          store2.byTool().find(r => r.tool === 'doubaowork')?.total === total && keysOf().length === 3);
+        ok('未变化的文件再次扫描幂等', store2.byTool().find(r => r.tool === 'doubaowork')?.total === total &&
+          keysOf().length === 4 && !!find(lost));
+
+        // 同回复的另一个阶段先回来，旧用量没有对应元组，不可据此删掉。
+        const late = context_window_usage => ({ extra: extra({ message_id: 'missing', conversation_id: 'conv-mig', context_window_usage }) });
+        put('Profile 3', stateTree({ a: late(CWU_B) }));
+        await scanner.scanAll({ quiet: true });
+        ok('不同阶段用量不匹配时保留旧行', !!find(lost) && keysOf().length === 5);
+        put('Profile 3', stateTree({ a: late(CWU_B), b: late(CWU_DEFAULT) }));
+        await scanner.scanAll({ quiet: true });
+        ok('旧阶段重新出现后增量扫描原地迁移，不重复加账', !find(lost) && keysOf().length === 5 &&
+          find(dk('doubaowork', 'conv-mig', 'missing'))?.total_tokens === 17000 &&
+          store2.byTool().find(r => r.tool === 'doubaowork')?.total === total + 17700);
+
+        // 中断升级或混用旧客户端可能让两代键共存。缺值允许互补，已知冲突不自动合并。
+        const coexist = (id, oldDevice, newDevice, overrides = {}) => {
+          const legacy = { ...old, project: 'retained', dedup_key: 'doubaowork:conv-mig:' + id };
+          const current = { ...old, model: null, dedup_key: dk('doubaowork', 'conv-mig', id) };
+          const seed = (e, device) => {
+            const s = store2.stageWrites({ device });
+            s.store.insertEvent(e);
+            s.replay();
+          };
+          seed(legacy, oldDevice);
+          seed({ ...current, ...overrides }, newDevice);
+          const staged = store2.stageWrites({ device: 'windows' });
+          staged.store.insertDoubaoEvent(current);
+          staged.replay();
+          return [find(legacy.dedup_key), find(current.dedup_key)];
+        };
+        const [previous, merged] = coexist('same', 'unknown', 'windows');
+        ok('并存的同一阶段只保留一行，补回旧行模型和项目并保留已知设备',
+          !previous && merged.device === 'windows' && merged.model === old.model && merged.project === 'retained');
+        const [vps, windows] = coexist('other-device', 'vps', 'windows');
+        ok('设备冲突不合并', vps?.device === 'vps' && windows?.device === 'windows');
+        const [earlier, later] = coexist('other-time', 'windows', 'unknown', { ts: old.ts + 1 });
+        ok('同键时间不符不移除旧行，也不重标另一行的设备', earlier && later.device === 'unknown');
+        const [ambiguous] = coexist('msg:ambiguous', 'windows', 'windows');
+        ok('含冒号的旧键不猜测分段', !!ambiguous);
       } finally { SOURCES.splice(0, SOURCES.length, ...originals); store2.close(); }
     }
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }

@@ -33,12 +33,9 @@ export function readLinesFrom(path, offset, onLine) {
         reject(err);
         return;
       }
-      if (start > 0) {
-        pos += start;
-        leftover = start < buf.length ? buf.subarray(start) : null;
-      } else {
-        leftover = buf;
-      }
+      // 无换行的 chunk 在上面已暂存并返回，此处至少消费了一行。
+      pos += start;
+      leftover = start < buf.length ? buf.subarray(start) : null;
     });
     stream.on('end', () => resolve({ newOffset: pos }));
     stream.on('error', reject);

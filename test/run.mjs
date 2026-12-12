@@ -817,7 +817,8 @@ const cli = (args) => spawnSync(process.execPath, ['--disable-warning=Experiment
   // Kimi：wire.jsonl 三种 usage 形状 + 项目名映射
   ok('kimi 7550（camelCase 2680 + Anthropic 4020 + OpenAI 兼容 850）', byTool.kimi?.t === 7550, JSON.stringify(byTool.kimi));
   ok('kimi 3 事件（零用量跳过、重复 uuid dedup）', byTool.kimi?.n === 3, JSON.stringify(byTool.kimi));
-  const kimiEv = q("SELECT input_tokens, cached_input, project, model FROM events WHERE tool='kimi' ORDER BY ts");
+  const kimiEv = q("SELECT input_tokens, cached_input, project, model, session_id FROM events WHERE tool='kimi' ORDER BY ts");
+  ok('Kimi 会话归属 session 目录', kimiEv.every(e => e.session_id === 'session_s-kimi'));
   ok('kimi OpenAI 兼容形状扣减缓存不双计（input=200, cached=600）',
     kimiEv[2]?.input_tokens === 200 && kimiEv[2]?.cached_input === 600, JSON.stringify(kimiEv[2]));
   ok('kimi 模型取 config.update 别名（kimi-code/k3 → k3）', kimiEv.every(e => e.model === 'k3'), JSON.stringify(kimiEv.map(e => e.model)));
@@ -2163,6 +2164,10 @@ await (await import('./argon-pricing.mjs')).testArgonPricing(ok);
 await (await import('./official-pricing.mjs')).testOfficialPricing(ok);
 await (await import('./maintenance-loop.mjs')).testMaintenanceLoop(ok);
 await (await import('./opencode-memory.mjs')).testOpencodeMemory(ok);
+await (await import('./source-columns.mjs')).testSourceColumns(ok, PROC_HOME);
+await (await import('./sqlite-cursors.mjs')).testSqliteCursors(ok, PROC_HOME);
+await (await import('./scan-rewrite.mjs')).testScanRewrite(ok);
+await (await import('./source-health.mjs')).testSourceHealth(ok, PROC_HOME);
 await (await import('./scan-complexity.mjs')).testScanComplexity(ok);
 await (await import('./history-cache.mjs')).testHistoryCache(ok);
 await (await import('./idle-scan.mjs')).testIdleScan(ok);

@@ -21,7 +21,8 @@ const claude = [{ type: 'user', timestamp: ts(0), message: { content: secret } }
   { type: 'assistant', timestamp: ts(1), sessionId: sid, requestId: secret,
     cwd: `/company/${secret}`, message: { id: 'msg-' + secret, model: 'claude-opus-4-1',
       content: [{ type: 'text', text: secret }], usage: { input_tokens: 10,
-        cache_read_input_tokens: 2, cache_creation_input_tokens: 3, output_tokens: 4, secret } } }];
+        cache_read_input_tokens: 2, cache_creation_input_tokens: 3,
+        cache_creation: { ephemeral_1h_input_tokens: 2, secret }, output_tokens: 4, secret } } }];
 claude.push({ ...claude[1], timestamp: ts(2), message: { ...claude[1].message,
   usage: { ...claude[1].message.usage, output_tokens: 12 } } });
 const codex = [{ type: 'session_meta', timestamp: ts(0), payload: { id: sid, cwd: `/company/${secret}`, instructions: secret } },
@@ -55,14 +56,18 @@ console.log('PASS projection removes body, private paths, credentials, arguments
 
 function sink() { return new Store(':memory:'); }
 function totals(s) { return s.db.prepare(`SELECT ts, model, input_tokens, cached_input,
-  cache_write, output_tokens, reasoning_tokens, total_tokens FROM events ORDER BY ts, id`).all()
+  cache_write, cache_write_1h, output_tokens, reasoning_tokens, total_tokens FROM events ORDER BY ts, id`).all()
   .map(e => Object.values(e)); }
 for (const [tool, fn, raw] of [['claude-code', collectClaudeFile, paths.claude], ['codex', collectCodexFile, paths.codex]]) {
   const original = sink(), safe = sink();
   await fn(original, { tool, path: raw, fileId: sid, offset: 0, version: 5 });
   await fn(safe, { tool, path: projected[tool], fileId: sid, offset: 0, version: 5 });
   assert.deepEqual(totals(safe), totals(original));
-  if (tool === 'claude-code') assert.equal(safe.db.prepare('SELECT output_tokens FROM events').get().output_tokens, 12);
+  if (tool === 'claude-code') {
+    const event = safe.db.prepare('SELECT output_tokens, cache_write_1h FROM events').get();
+    assert.equal(event.output_tokens, 12);
+    assert.equal(event.cache_write_1h, 2);
+  }
   const before = safe.db.prepare('SELECT COUNT(*) n FROM events').get().n;
   await fn(safe, { tool, path: projected[tool], fileId: sid, offset: 0, version: 5 });
   assert.equal(safe.db.prepare('SELECT COUNT(*) n FROM events').get().n, before);

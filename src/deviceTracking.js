@@ -3,6 +3,7 @@ import { basename } from 'node:path';
 import { SOURCES } from './config.js';
 import { canonicalCodexKey } from './codexKeys.js';
 import { DEVICE_IDS, sourceDevice } from './devices.js';
+import { COLLECTOR_WRITES } from './collectorWrites.js';
 
 const TABLES = ['events', 'tool_calls', 'credit_usage', 'files'];
 const MIGRATION = 'migration:devices:v2';
@@ -82,31 +83,21 @@ export function installDeviceTracking(store) {
   migrateDevices(store.db);
   store._deviceTracking = true;
   store._deviceContext = 'local';
-  for (const [table, methods] of [['events', ['insertEvent', 'insertDshEvent', 'upsertClaudeEvent', 'upsertAntigravityEvent', 'upsertHermesEvent']],
-    ['tool_calls', ['insertToolCall']], ['credit_usage', ['insertCredit']]]) {
+  for (const table of TABLES) {
+    const methods = Object.keys(COLLECTOR_WRITES).filter(name => COLLECTOR_WRITES[name].tagTable === table);
+    if (!methods.length) continue;
     const tag = store.db.prepare(`UPDATE ${table} SET device = ? WHERE dedup_key = ? AND device = 'unknown'`);
     for (const name of methods) {
-      if (typeof store[name] !== 'function') continue;
       const original = store[name];
       store[name] = function(record, ...args) {
         const result = original.call(this, record, ...args);
+        if (this._deviceContext === 'unknown') return result; // 避免同值 UPDATE 误触发 total_changes()
         const key = record.tool === 'codex' ? canonicalCodexKey(record.dedup_key) : record.dedup_key;
         tag.run(this._deviceContext, key);
         return result;
       };
     }
   }
-  const stage = store.stageWrites;
-  store.stageWrites = function({ device = 'local' } = {}) {
-    if (!DEVICE_IDS.includes(device)) throw new Error('Invalid source device');
-    const result = stage.call(this), replay = result.replay;
-    result.replay = () => {
-      const before = this._deviceContext;
-      this._deviceContext = device;
-      try { return replay(); } finally { this._deviceContext = before; }
-    };
-    return result;
-  };
   const save = store.saveFile, tagFile = store.db.prepare('UPDATE files SET device = ? WHERE path = ?');
   store.saveFile = function(record) {
     const result = save.call(this, record);

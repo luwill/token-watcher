@@ -1,7 +1,7 @@
-import { DatabaseSync } from 'node:sqlite';
 import { basename } from 'node:path';
 import { createHash } from 'node:crypto';
 import { normalizeModel } from '../models.js';
+import { iterate, readSqlite, recentRows, recordSqliteTool, rowidWindow } from './sqlite.js';
 
 /**
  * Hermes Agent 采集器：只读 `~/.hermes/state.db`（可与其 WAL 并发）。
@@ -40,37 +40,22 @@ function aggKey(r) {
 
 export async function collectHermesDb(store, { tool, path, state, version }) {
   const st = { smuLastSeen: 0, msgMaxRowid: 0, ...(state ?? {}), _v: version };
-  let inserted = 0;
-  let db;
-  try {
-    db = new DatabaseSync(path, { readOnly: true });
-  } catch {
-    return { inserted, state: st, skip: true }; // 库不存在/被锁：跳过本轮（用户没装 Hermes）
-  }
-  try {
+  return readSqlite(path, state, db => {
+    let inserted = 0;
     // 项目名来自 sessions.cwd（实测覆盖率约半数；缺失则 null，不靠目录名猜）
     const sessCwd = db.prepare('SELECT cwd FROM sessions WHERE id = ?');
 
-    // Node 22.13 的 iterator 需持有 statement 强引用，防 GC 提前释放（同 OpenCode）
-    const iterate = (sql, ...params) => {
-      const statement = db.prepare(sql);
-      const rows = statement.iterate(...params);
-      Object.defineProperty(rows, 'statementRef', { value: statement });
-      return rows;
-    };
-
     // ---- 用量事件：session_model_usage 按 last_seen 水位增量 ----
     // last_seen 是 epoch 秒（real）；events.ts 是毫秒整数。
-    const since = Math.max(0, (st.smuLastSeen || 0) - LOOKBACK_MS / 1000);
-    const rows = iterate(`
-      SELECT session_id, model, billing_provider, billing_mode, billing_base_url, task,
-             api_call_count, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-             reasoning_tokens, last_seen
-      FROM session_model_usage
-      WHERE last_seen > ? ORDER BY last_seen`, since);
+    const rows = recentRows(db, st, {
+      key: 'smuLastSeen', column: 'last_seen', lookback: LOOKBACK_MS / 1000, identity: aggKey,
+      select: `SELECT session_id, model, billing_provider, billing_mode, billing_base_url, task,
+                      input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+                      reasoning_tokens, last_seen
+               FROM session_model_usage`,
+    });
     for (const r of rows) {
       const lastSeen = Number(r.last_seen) || 0;
-      if (lastSeen > st.smuLastSeen) st.smuLastSeen = lastSeen;
 
       const input = r.input_tokens || 0;
       const cached = r.cache_read_tokens || 0;
@@ -97,28 +82,18 @@ export async function collectHermesDb(store, { tool, path, state, version }) {
       });
     }
 
-    // ---- 工具调用：messages.tool_name 非空行，按 rowid 水位 + 删行检测 ----
-    // messages.id == rowid（实测 0 不一致），但 id 稀疏（max 45918 / 17723 行）说明会删行：
-    // 删掉最大 rowid 后号会被复用，纯 rowid 水位会静默漏掉复用的新行（同 OpenCode part 教训）。
-    // 表变短即删过行 → 水位退回 0 整表重读，dedup 保证幂等。
-    const msgTop = db.prepare('SELECT MAX(rowid) AS m FROM messages').get()?.m ?? 0;
-    if (msgTop < st.msgMaxRowid) st.msgMaxRowid = 0;
-    const tools = iterate(`
-      SELECT rowid AS rid, id, session_id, tool_name, timestamp
+    // 非工具消息也可位于游标处。用边界行身份识别替换快照和旧号复用。
+    const messages = rowidWindow(db, st, 'msgMaxRowid', 'messages', 'id, session_id, tool_name, timestamp');
+    const tools = iterate(db, `
+      SELECT id, session_id, tool_name, timestamp
       FROM messages
       WHERE rowid > ? AND rowid <= ? AND tool_name IS NOT NULL AND tool_name <> ''
-      ORDER BY rowid`, st.msgMaxRowid, msgTop);
+      ORDER BY rowid`, messages.after, messages.top);
     for (const t of tools) {
       const ts = Math.round((Number(t.timestamp) || 0) * 1000);
       if (!ts || !t.tool_name) continue;
-      store.insertToolCall({
-        ts, tool, name: t.tool_name, session_id: t.session_id,
-        dedup_key: `hermes:tc:${t.id}`,
-      });
+      recordSqliteTool(store, tool, t.id, t.session_id, t.tool_name, ts);
     }
-    st.msgMaxRowid = Math.max(st.msgMaxRowid, msgTop);
-  } finally {
-    db.close();
-  }
-  return { inserted, state: st };
+    return { inserted, state: st };
+  });
 }

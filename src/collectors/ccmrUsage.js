@@ -1,6 +1,7 @@
 import { closeSync, openSync, readSync } from 'node:fs';
 import { readLinesFrom } from './lines.js';
 import { normalizeModel } from '../models.js';
+import { cacheWrite1h } from './claude.js';
 
 /**
  * ccmr 网关用量日志采集器：~/.ccmr/usage.jsonl（ccmr ≥ 1.29.0），每次上游尝试一行 JSON。
@@ -60,9 +61,8 @@ export async function collectCcmrUsageFile(store, { tool, path, offset, state, n
     if (!total) return; // 没拿到可计的用量
     const thinking = u.output_tokens_details?.thinking_tokens;
     const messageId = typeof e.message_id === 'string' && e.message_id ? e.message_id : null;
-    // transcript 已记下同一条响应：不重复计
-    if (messageId && store.hasCcmrMessage(messageId)) return;
-    inserted += store.insertEvent({
+    // 在回放事务内匹配，此时并发扫描中先提交的 transcript 也已可见。
+    inserted += store.insertCcmrGatewayEvent({
       ts: Date.parse(e.ts_end) || Date.parse(e.ts) || now,
       tool,
       model: normalizeModel(e.response_model || e.model_id || e.model),
@@ -71,11 +71,12 @@ export async function collectCcmrUsageFile(store, { tool, path, offset, state, n
       input_tokens: input,
       cached_input: cached,
       cache_write: cacheWrite,
+      cache_write_1h: cacheWrite1h(u),
       output_tokens: output,
       reasoning_tokens: Number.isSafeInteger(thinking) && thinking > 0 ? thinking : 0,
       total_tokens: total,
       dedup_key: `ccmr-gateway:${messageId ?? 'noid'}:${e.id}`,
-    });
+    }, messageId);
   });
   return { newOffset: settled, inserted, settleAt, state: { head } };
 }

@@ -1,4 +1,5 @@
 import { dirname, join } from 'node:path';
+import { createHash } from 'node:crypto';
 
 /** 兼容已规范化的 Codex 键，避免回退后把同一事件重新入账。 */
 export function canonicalCodexKey(key) {
@@ -7,6 +8,57 @@ export function canonicalCodexKey(key) {
   if (!m) return key;
   const stem = m[2].replaceAll('\\', '/').split('/').pop().replace(/\.jsonl(?:\.(?:zst|zstd))?$/i, '');
   return `codex:${m[1] || ''}file:${stem}:${m[3]}`;
+}
+
+export function hasCodexHistory(db, stem) {
+  const event = `codex:file:${stem}`, call = `codex:tc:file:${stem}`;
+  return !!db.prepare(`SELECT 1 FROM events WHERE dedup_key >= ? AND dedup_key < ?
+    UNION ALL SELECT 1 FROM tool_calls WHERE dedup_key >= ? AND dedup_key < ? LIMIT 1`)
+    .get(event + ':', event + ';', call + ':', call + ';');
+}
+
+/**
+ * 同一 rollout 被截短或替换后，文件内序号可能从头复用。按时间索引只核对同一
+ * rollout 的候选，要求会话和各项用量均一致。两份未变化的镜像仍沿用原键。
+ * 只为实际重读过的文件启用，后续追加也可能复用尚未恢复的尾部序号。
+ */
+export function codexRewriteKeys(db, stem, state) {
+  // 同一响应的输出可能晚到。只有响应摘要、会话和输入分项都匹配时才允许补大旧行。
+  const response = db.prepare(`SELECT dedup_key FROM events
+    WHERE trace_id GLOB 'local-codex:*' AND trace_id = ? AND +tool = 'codex'
+      AND dedup_key >= ? AND dedup_key < ? AND session_id = ?
+      AND input_tokens = ? AND cached_input = ? AND cache_write = ? LIMIT 2`);
+  const old = db.prepare(`SELECT dedup_key, trace_id FROM events INDEXED BY idx_events_tool_ts
+    WHERE tool = 'codex' AND ts = ? AND dedup_key >= ? AND dedup_key < ?
+      AND session_id = ? AND input_tokens = ? AND cached_input = ? AND cache_write = ?
+      AND output_tokens = ? AND reasoning_tokens = ? AND total_tokens = ?`);
+  const occupied = db.prepare('SELECT 1 FROM events WHERE dedup_key = ?');
+  const prefix = `codex:file:${stem}`;
+  // 两笔同毫秒请求可能分两轮读到，保留最后一毫秒用过的键。上限避免异常时间戳撑大游标。
+  const used = new Set(state.rewriteTail?.keys);
+  return event => {
+    const key = canonicalCodexKey(event.dedup_key);
+    const usage = [event.session_id, event.input_tokens, event.cached_input, event.cache_write,
+      event.output_tokens, event.reasoning_tokens, event.total_tokens];
+    const exact = event.trace_id && response.all(event.trace_id, prefix + ':', prefix + ';',
+      event.session_id, event.input_tokens, event.cached_input, event.cache_write);
+    const matches = exact?.length === 1 ? exact :
+      old.all(event.ts, prefix + ':', prefix + ';', ...usage).filter(r =>
+        !used.has(r.dedup_key) && (!event.trace_id || !r.trace_id || r.trace_id === event.trace_id));
+    // 同一毫秒的两笔相同用量不能合并。已知响应 ID 优先，v7 无摘要行仍可按原键认领。
+    const match = matches.find(r => event.trace_id && r.trace_id === event.trace_id)
+      ?? matches.find(r => r.dedup_key === key) ?? matches[0];
+    let resolved = match?.dedup_key ?? key;
+    if (!match && occupied.get(key)) {
+      const hash = createHash('sha256').update(JSON.stringify([event.ts, ...usage, event.trace_id])).digest('hex').slice(0, 24);
+      resolved = `${key}:rewrite:${hash}`;
+    }
+    used.add(resolved);
+    if (state.rewriteTail?.ts !== event.ts) state.rewriteTail = { ts: event.ts, keys: [] };
+    state.rewriteTail.keys.push(resolved);
+    if (state.rewriteTail.keys.length > 64) state.rewriteTail.keys.shift();
+    return resolved;
+  };
 }
 
 const MIGRATION_KEY = 'migration:codex-keys:v1';

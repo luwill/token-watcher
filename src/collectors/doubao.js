@@ -27,8 +27,8 @@ import { normalizeModel } from '../models.js';
  * - 时间取 extra.create_time（毫秒 double）；会话 = extra.conversation_id；
  *   去重键 = tool:conversation_id:message_id:cwu 摘要（4 段）。任务状态记录每个流式分片都整体
  *   重写、WAL 与压实后的 .ldb 各存一份、其他窗口的同源 store 还有副本、scopes 撤销日志留旧版，
- *   全靠这把键收拢：内容不变的重写幂等，内容变化即新请求。v1 键没有摘要段（3 段），升版全量
- *   重扫时由 store.dropStaleDoubaoEvents 清掉，否则新旧并存双计。
+ *   全靠这把键收拢：内容不变的重写幂等，内容变化即新请求。v1 键没有摘要段（3 段），
+ *   仅当本次读到匹配的用量时，由 store.insertDoubaoEvent 将旧键就地升级。
  * - 豆包工作里这条记录只在任务进行中存在，任务结束就被删掉；只能靠常驻扫描在 compaction
  *   前从 WAL 里抓到，历史不可追溯。豆包本体（已卸载）的残留库是冻结快照，一次导入。
  * - 值可能被值级 snappy 包装（ff 11 02）或外置到 .indexeddb.blob 目录；两者都认，
@@ -187,18 +187,16 @@ export function doubaoEvents(root, tool) {
       output_tokens: 0,
       reasoning_tokens: 0,
       total_tokens: usage.input,
-      // 4 段：末段是 cwu 摘要——同一回复不同阶段的元组各成一条；store.dropStaleDoubaoEvents 靠段数识别 v1 行
+      // 末段是 cwu 摘要，同一回复不同阶段的元组各成一条。
       dedup_key: `${tool}:${conversation ?? '-'}:${identity}:${cwuDigest}`,
     });
   }
   return events;
 }
 
-export async function collectDoubaoFile(store, { tool, path, state }) {
+export async function collectDoubaoFile(store, { tool, path }) {
   const kind = doubaoFileKind(path);
   if (!kind) return { newOffset: 0, inserted: 0 };
-  // 全量重扫（首扫或采集器升版）先清本工具的 v1 键旧行；v2 行不匹配，重复调用无害
-  const purged = state ? 0 : store.dropStaleDoubaoEvents(tool);
   const buf = await readFile(path);
   let inserted = 0, undecodable = 0;
   let values;
@@ -215,7 +213,7 @@ export async function collectDoubaoFile(store, { tool, path, state }) {
       if (off < 0) continue;
       root = parseSSV(bytes, off).value;
     } catch { undecodable++; continue; } // scopes 撤销日志等非对象存储值：旧副本，去重后本就无贡献
-    for (const ev of doubaoEvents(root, tool)) inserted += store.insertEvent(ev);
+    for (const ev of doubaoEvents(root, tool)) inserted += store.insertDoubaoEvent(ev);
   }
-  return { newOffset: 0, inserted, undecodable, purged };
+  return { newOffset: 0, inserted, undecodable };
 }

@@ -1,6 +1,7 @@
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { SOURCES, HOME, DATA_DIR } from './config.js';
+import { AGENT_LABEL, LEGACY_LABEL } from './agent.js';
 import { normalizeExtraRoot } from './rootPaths.js';
 
 /**
@@ -77,7 +78,12 @@ export function extraRootsCommand(positionals, { log }) {
       writeMap(map);
       log(`已移除 ${tool} → ${stored}（已入库的该镜像历史用量不受影响）`);
     }
-    log('重启服务后生效（launchd 托管：launchctl kickstart -k gui/$(id -u)/com.tokenmeter.server；手动运行则重启 serve）');
+    log('重启服务后生效。手动运行请重启 serve。');
+    if (process.platform === 'darwin') {
+      log('若由 launchd 托管，请按安装方式只重启对应服务。');
+      log(`  token-watcher install-agent    launchctl kickstart -k gui/$(id -u)/${AGENT_LABEL}`);
+      log(`  旧版手写 plist                  launchctl kickstart -k gui/$(id -u)/${LEGACY_LABEL}`);
+    }
     return true;
   } catch (err) {
     log(err.message);

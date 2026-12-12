@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, existsSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { parseArgs } from '../src/cliArgs.js';
 import { Store } from '../src/store.js';
@@ -35,6 +35,82 @@ function seed(db, key, total = 100, output = 10, tool = 'codex') {
 }
 function seedCall(db, key) {
   db.prepare("INSERT INTO tool_calls VALUES (1, 'codex', 'shell', 's', ?)").run(key);
+}
+
+function checkCliMigrations() {
+  const root = mkdtempSync(join(tmpdir(), 'tw-cli-migrations-'));
+  try {
+    // macOS 也只操作隔离 HOME。拦截 open / launchctl，且不给子进程真实 PATH。
+    const preload = join(root, 'stub.mjs');
+    writeFileSync(preload, `import cp from 'node:child_process';
+      import { syncBuiltinESMExports } from 'node:module';
+      cp.execFileSync = command => { throw new Error('stub: ' + command); };
+      syncBuiltinESMExports();`);
+    const run = (home, ...args) => {
+      const env = { HOME: home, USERPROFILE: home, PATH: root, TMPDIR: root, TMP: root, TEMP: root,
+        XDG_DATA_HOME: join(home, 'data'), XDG_CONFIG_HOME: join(home, 'config'),
+        LOCALAPPDATA: join(home, 'local'), APPDATA: join(home, 'roaming'),
+        TOKENMETER_OFFLINE: '1', TOKENMETER_NO_KEYCHAIN: '1' };
+      const r = spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, CLI, ...args],
+        { env, encoding: 'utf8', timeout: 15000 });
+      const macOnly = ['install-agent', 'uninstall-agent', 'bar'].includes(args[0]);
+      const fail = macOnly && (process.platform !== 'darwin' || args[0] !== 'uninstall-agent');
+      assert.equal(r.status, fail ? 1 : 0, r.error?.message || r.stderr + r.stdout);
+      if (fail) assert.match(r.stdout, /stub: |macOS|找不到/);
+      return r.stdout;
+    };
+    // 直接以扫描命令首次升级时，必须在同一进程加载刚迁入的镜像配置。
+    const scanHome = join(root, 'first-scan');
+    mkdirSync(join(scanHome, '.token-stats'), { recursive: true });
+    mkdirSync(join(scanHome, 'mirror'));
+    writeFileSync(join(scanHome, '.token-stats/extra-roots.json'), JSON.stringify({ 'claude-code': ['~/mirror'] }));
+    writeFileSync(join(scanHome, 'mirror/first.jsonl'), JSON.stringify({ type: 'assistant',
+      timestamp: '2026-12-01T10:00:00Z', sessionId: 'first', message: { id: 'm1', model: 'a',
+        usage: { input_tokens: 40, output_tokens: 2 } } }) + '\n');
+    run(scanHome, 'scan');
+    const first = new DatabaseSync(join(scanHome, '.tokenmeter/tokenmeter.db'), { readOnly: true });
+    try { assert.equal(first.prepare("SELECT total_tokens FROM events WHERE tool='claude-code'").get()?.total_tokens, 42); }
+    finally { first.close(); }
+
+    const home = join(root, 'upgrade');
+    const legacy = join(home, '.token-stats'), current = join(home, '.tokenmeter');
+    mkdirSync(legacy, { recursive: true });
+    writeFileSync(join(legacy, 'extra-roots.json'), JSON.stringify({ codex: ['~/first'] }));
+    const original = legacyDb(join(legacy, 'token-stats.db'));
+    try { seed(original, 'other:old', 123, 10, 'claude-code'); } finally { original.close(); }
+    const skipMigration = ['--help', '--version', 'bar', 'uninstall-agent'];
+    if (process.platform !== 'darwin') skipMigration.push('install-agent');
+    for (const command of skipMigration) {
+      run(home, command);
+      assert(existsSync(join(legacy, 'token-stats.db')), command);
+      assert(!existsSync(current), command);
+    }
+    assert.match(run(home, 'extra-roots', 'list'), /~\/first/);
+    const hint = run(home, 'extra-roots', 'add', 'codex', '~/second');
+    if (process.platform === 'darwin') {
+      assert(hint.includes('com.tokenwatcher.server') && hint.includes('com.tokenmeter.server'));
+    }
+    assert.deepEqual(JSON.parse(readFileSync(join(current, 'extra-roots.json'), 'utf8')),
+      { codex: ['~/first', '~/second'] });
+    assert(existsSync(join(current, 'token-stats.db')) && !existsSync(join(current, 'tokenmeter.db')));
+    run(home, 'leaderboard', 'status');
+    assert(!existsSync(join(current, 'token-stats.db')));
+    const migrated = new DatabaseSync(join(current, 'tokenmeter.db'), { readOnly: true });
+    try { assert.equal(migrated.prepare('SELECT total_tokens FROM events').get().total_tokens, 123); }
+    finally { migrated.close(); }
+
+    // 两个目录或同一目录下两种库名并存，均不得覆盖或吞掉旧文件。
+    mkdirSync(legacy);
+    for (const dir of [legacy, current]) writeFileSync(join(dir, 'token-stats.db'), 'sentinel');
+    run(home, 'leaderboard', 'status');
+    for (const dir of [legacy, current]) assert.equal(readFileSync(join(dir, 'token-stats.db'), 'utf8'), 'sentinel');
+    run(home, 'uninstall', '--purge-data', '--yes');
+    assert(!existsSync(current) && existsSync(join(legacy, 'token-stats.db')));
+    if (process.platform === 'darwin') {
+      run(home, 'install-agent'); // 桩令 bootstrap 失败，但创建 logs 前必须已迁移目录
+      assert(existsSync(join(current, 'logs')) && existsSync(join(current, 'token-stats.db')));
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
 }
 
 export async function testReleaseBlockers(ok) {
@@ -71,6 +147,7 @@ export async function testReleaseBlockers(ok) {
       assert.equal(existsSync(join(home, '.tokenmeter')), false);
       assert.equal(existsSync(join(home, '.token-stats')), true);
     });
+    await check('CLI 旧目录先于配置与日志迁移，库名仅在打开 Store 时迁移，保留新旧共存数据', checkCliMigrations);
     await check('真实 CLI 将保留字 today 保存为排行榜昵称（隔离且离线）', () => {
       const home = join(root, 'nickname'); mkdirSync(home);
       const r = spawnSync(process.execPath, [CLI, 'leaderboard', 'on', 'today'],

@@ -41,9 +41,9 @@ export async function collectKimiFile(store, { tool, path, offset, state, versio
   let inserted = 0;
 
   // sessions/<wd>/session_<uuid>/agents/<agent>/wire.jsonl
-  const agentsDir = dirname(path);            // …/agents/<agent>
-  const sessionDir = dirname(agentsDir);      // …/session_<uuid>
-  const wdDir = dirname(dirname(sessionDir)); // …/<wd_key>
+  const agentDir = dirname(path);
+  const sessionDir = dirname(dirname(agentDir));
+  const wdDir = dirname(sessionDir);
   const sessionId = basename(sessionDir);
   const project = await projectNameOf(basename(wdDir));
 

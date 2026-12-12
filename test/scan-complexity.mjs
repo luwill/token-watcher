@@ -84,6 +84,16 @@ export async function testScanComplexity(ok) {
       assert.deepEqual(rest, [200_000]);
       assert.equal(again.newOffset, newOffset + 200_001);
     });
+
+    await check('readLinesFrom: nonzero cursor, empty lines, UTF-8 byte positions and callback errors', async () => {
+      const file = join(root, 'positions.jsonl');
+      writeFileSync(file, '旧\n\n中\né\r\n未完');
+      const rows = [];
+      const { newOffset } = await readLinesFrom(file, 4, (line, end) => rows.push([line, end]));
+      assert.deepEqual(rows, [['', 5], ['中', 9], ['é\r', 13]]);
+      assert.equal(newOffset, 13);
+      await assert.rejects(readLinesFrom(file, 4, () => { throw new Error('callback error'); }), /callback error/);
+    });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

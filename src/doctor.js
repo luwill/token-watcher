@@ -3,19 +3,20 @@ import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { SOURCES, DB_PATH, DATA_DIR, EXTRA_ROOTS, isOffline } from './config.js';
-import { isUnderRoot } from './scanner.js';
+import { isUnderRoot, scanOnce } from './scanner.js';
 import { zstdInstallHint } from './zstd.js';
-import { computeHealth } from './server.js';
+import { computeHealth } from './health.js';
 import { zcodeQuotaTargets } from './zcodeQuota.js';
 import { readClaudeOauthToken } from './claudeUsage.js';
 import { getLeaderboardState } from './leaderboard.js';
+import { deviceDb } from './devices.js';
 
 /**
  * token-watcher doctor：把面板上的健康自检带到终端，外加环境与库体检。
- * 退出码：0 = 全绿或有警示（stale/empty）；1 = 存在 error（解析失败/库损坏）。
+ * 退出码：0 = 正常或有警示（stale/empty/missing/unavailable），1 = 解析失败、库损坏等错误。
  */
 const pad = (s, n) => String(s).padEnd(n, ' ');
-const ICON = { ok: '✓', empty: '·', stale: '⚠', error: '✗' };
+const ICON = { ok: '✓', empty: '·', missing: '·', unavailable: '⚠', stale: '⚠', error: '✗' };
 
 export async function runDoctor(store, scannerStats, { log = console.log } = {}) {
   const problems = [];
@@ -50,18 +51,31 @@ export async function runDoctor(store, scannerStats, { log = console.log } = {})
   } catch { log('  ⚠ 每日备份：尚无（服务跑满 30 秒后生成）'); }
 
   log('数据源');
-  const health = computeHealth(store.db, scannerStats || {});
+  const display = deviceDb(store.db);
+  const health = computeHealth(display, scannerStats || {});
   for (const h of health) {
     const src = SOURCES.find(s => s.tool === h.tool);
-    const existsOnDisk = (src?.roots || []).some(r => existsSync(r));
     const icon = ICON[h.status] ?? '?';
     const tail = [];
-    if (!existsOnDisk) tail.push('未安装（正常跳过）');
+    if (h.status === 'missing') tail.push('未找到数据源，可能未安装或未挂载，保留历史');
+    if (h.status === 'unavailable') tail.push(`本轮 ${h.read_errors} 处不可读，保留游标并重试`);
     if (h.status === 'stale') tail.push('文件在写但无新事件，疑似格式漂移');
     if (h.status === 'error') tail.push(`解析失败：${h.last_error ?? ''}`);
-    if (h.last_error && h.status !== 'error') tail.push(`上次错误：${h.last_error}`);
+    if (h.last_error && h.status !== 'error') tail.push(h.last_error);
     log(`  ${icon} ${pad(src?.label ?? h.tool, 12)} ${pad(h.status, 5)} 事件 ${String(h.events).padStart(7)}  ${tail.join('；')}`);
     if (h.status === 'error') problems.push(`${h.tool} 解析失败`);
+  }
+
+  if (hasDsh) {
+    const pending = store.db.prepare("SELECT COUNT(*) n FROM events WHERE tool = 'dsh' AND trace_id IS NOT NULL").get().n;
+    if (pending) log(`  ⚠ DSH 有 ${pending} 条本地 Codex 记录无法与原生请求核对，已保留，可能有重叠。`);
+  }
+  // 仅体检时统计三段旧键，不在每次文件扫描时遍历历史。
+  const legacy = display.prepare(`SELECT tool, COUNT(*) n FROM events
+    WHERE tool IN ('doubao', 'doubaowork') AND dedup_key GLOB (tool || ':*:*')
+      AND dedup_key NOT GLOB '*:*:*:*' GROUP BY tool`).all();
+  for (const { tool, n } of legacy) {
+    log(`  ⚠ ${tool} 保留 ${n} 条三段旧键记录，未找到可核对的新阶段，历史合计可能包含重叠用量。`);
   }
 
   // ccmr 的 transcript 只落盘 Claude Code 采纳的响应；网关用量日志把被放弃、超时和没落盘的请求补回来。
@@ -84,7 +98,7 @@ export async function runDoctor(store, scannerStats, { log = console.log } = {})
     for (const [tool, root] of extraPairs) {
       if (!existsSync(root)) { log(`  ⚠ ${tool} ${root} 目录不存在（未同步/未挂载？恢复后自动续扫）`); continue; }
       let count = 0, newest = 0;
-      for (const r of store.db.prepare('SELECT path, mtime_ms FROM files WHERE tool = ?').all(tool)) {
+      for (const r of display.prepare('SELECT path, mtime_ms FROM files WHERE tool = ?').all(tool)) {
         if (!isUnderRoot(r.path, root)) continue;
         count++;
         if (r.mtime_ms > newest) newest = r.mtime_ms;
@@ -123,8 +137,6 @@ export async function runDoctor(store, scannerStats, { log = console.log } = {})
 
 /** 供 bin 使用：先扫一轮拿到新鲜 parse_errors，再体检 */
 export async function doctorCommand(store, { log = console.log } = {}) {
-  const { Scanner } = await import('./scanner.js');
-  const scanner = new Scanner(store, { log: () => {} });
-  await scanner.scanAll({ quiet: true });
-  return runDoctor(store, scanner.stats, { log });
+  const stats = await scanOnce(store, { quiet: true });
+  return runDoctor(store, stats, { log });
 }

@@ -1,6 +1,6 @@
 /** One DSH request can appear as a chunk, a message and a v3 snapshot copy. */
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, statSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, basename } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -9,6 +9,7 @@ import { Store } from '../src/store.js';
 import { Scanner } from '../src/scanner.js';
 import { SOURCES } from '../src/config.js';
 import { collectDshFile } from '../src/collectors/dsh.js';
+import { collectCodexFile } from '../src/collectors/codex.js';
 
 const T = Date.parse('2026-09-01T10:00:00Z');
 const usage = { inputTokens: 100, cacheReadTokens: 850, cacheWriteTokens: 50,
@@ -72,6 +73,178 @@ export async function testDshDedup(ok) {
   const scan = (store, path, fileId = 'session-a') => collectDshFile(store, { path, fileId });
   const oldName = 'session.jsonl.zstd', v3Name = 'session.v3.jsonl.zstd';
   try {
+    const response = 'resp_synthetic_shared_0001';
+    const wrapper = (provider = 'local-codex', id = response) => {
+      const rec = message();
+      rec.data.message.source = { model: 'test-model', provider, responseId: id };
+      return rec;
+    };
+    const writeNative = (id, output, file) => {
+      const path = join(root, file + '.jsonl');
+      const usage = { input_tokens: 1000, cached_input_tokens: 850, cache_write_input_tokens: 50,
+        output_tokens: output, reasoning_output_tokens: 20, total_tokens: 1000 + output };
+      const timestamp = new Date(T).toISOString();
+      writeFileSync(path, [
+        { type: 'turn_context', timestamp, payload: { model: 'test-model' } },
+        { type: 'token_usage_record', timestamp, payload: { response_id: id, usage } },
+        { type: 'event_msg', timestamp, payload: { type: 'token_count', info: {
+          last_token_usage: usage, total_token_usage: usage } } },
+      ].map(r => JSON.stringify(r) + '\n').join(''));
+      return path;
+    };
+    const native = async (store, id = response, output = 100, file = 'native') => {
+      const path = writeNative(id, output, file);
+      return collectCodexFile(store, { path, fileId: file, version: 8, offset: 0, state: { seq: 0, heads: [] } });
+    };
+    for (const dshFirst of [true, false]) {
+      await check(`Codex 与 DSH 同一响应仅统计原生请求，先读 ${dshFirst ? 'DSH' : 'Codex'}`, async () => {
+        const store = makeStore();
+        const path = fixture(v3Name, [chunk(), wrapper()]);
+        const viaDsh = () => scan(store, path);
+        const order = dshFirst ? [viaDsh, () => native(store)] : [() => native(store), viaDsh];
+        await order[0]();
+        assert.equal(store.countEvents().total, 1100);
+        await order[1]();
+        assert.equal(store.countEvents().total, 1100);
+        assert.equal(rows(store).length, 0);
+        // 旧快照只有 chunk，不能在重扫时使同一包装记录复活。
+        await scan(store, fixture(oldName, [chunk()]));
+        await viaDsh();
+        assert.equal(store.countEvents().total, 1100);
+        assert.ok(!JSON.stringify(store.db.prepare('SELECT * FROM events').all()).includes(response));
+      });
+    }
+    for (const dshFirst of [true, false]) {
+      await check(`同一响应原地补齐，先更新 ${dshFirst ? 'DSH' : 'Codex'} 仍只计完整用量`, async () => {
+        const store = makeStore();
+        const dir = join(root, 'stream-' + dshFirst, 'session-a');
+        const partial = wrapper();
+        partial.data.usage = { ...usage, outputTokens: 80, totalTokens: 1080 };
+        fixture(v3Name, [partial], dir);
+        const file = 'stream-' + dshFirst;
+        const path = writeNative(response, 80, file);
+        const original = SOURCES.slice();
+        const codex = { ...original.find(s => s.tool === 'codex'), roots: [path] };
+        const dsh = { ...original.find(s => s.tool === 'dsh'), roots: [dir] };
+        SOURCES.splice(0, SOURCES.length, ...(dshFirst ? [dsh, codex] : [codex, dsh]));
+        const scanner = new Scanner(store);
+        const run = () => scanner.scanAll({ quiet: true });
+        try {
+          await run();
+          assert.equal(store.countEvents().total, 1080);
+          const updateDsh = () => utimesSync(fixture(v3Name, [wrapper()], dir), 1, 1);
+          const updateCodex = () => writeNative(response, 100, file);
+          for (const write of dshFirst ? [updateDsh, updateCodex] : [updateCodex, updateDsh]) {
+            write();
+            await run();
+          }
+          assert.equal(store.countEvents().total, 1100);
+          assert.equal(store.countEvents().n, 1);
+          assert.equal(rows(store).length, 0);
+          writeNative(response, 80, file); // 较旧的原生副本迟到，不应回退或重计。
+          assert.equal((await run()).inserted, 0);
+          assert.equal(store.countEvents().total, 1100);
+        } finally {
+          scanner.stop();
+          SOURCES.splice(0, SOURCES.length, ...original);
+        }
+      });
+    }
+    const retry = () => {
+      const rec = wrapper('local-codex', response + '_retry');
+      rec.seq++;
+      rec.data.usage = { ...usage, outputTokens: 120, totalTokens: 1120 };
+      return rec;
+    };
+    await check('仅 DSH 有记录，同轮同输入的不同响应在单份快照和反向重扫时各计一次', async () => {
+      const store = makeStore();
+      await scan(store, fixture(v3Name, [chunk(), wrapper(), retry()]));
+      assert.equal(total(store), 2220);
+      await scan(store, fixture(oldName, [retry(), wrapper(), chunk()]));
+      assert.equal(total(store), 2220);
+      assert.equal(new Set(rows(store).map(r => r.trace_id)).size, 2);
+    });
+    await check('旧键原地补身份，不同响应跨文件重放不覆盖存量', async () => {
+      const store = makeStore();
+      await scan(store, fixture(oldName, [message()]));
+      await scan(store, fixture(v3Name, [wrapper()]));
+      await scan(store, fixture(oldName, [retry()]));
+      assert.equal(total(store), 2220);
+      await native(store);
+      assert.equal(total(store), 1120);
+      assert.equal(store.countEvents().total, 2220);
+    });
+    await check('首个响应已与 Codex 配对，同输入的另一响应仍可独立配对和重放', async () => {
+      const store = makeStore();
+      await native(store);
+      await scan(store, fixture(v3Name, [wrapper()]));
+      await scan(store, fixture(oldName, [retry()]));
+      assert.equal(total(store), 1120);
+      await native(store, response + '_retry', 120, 'native-retry');
+      await scan(store, fixture(v3Name, [retry(), wrapper()]));
+      assert.equal(total(store), 0);
+      assert.equal(store.countEvents().total, 2220);
+    });
+    await check('已匹配的流式结果晚到更多用量，原生记录更新后仍可重新核对', async () => {
+      const store = makeStore();
+      const partial = wrapper();
+      partial.data.usage = { ...usage, outputTokens: 80, totalTokens: 1080 };
+      await native(store, response, 80);
+      await scan(store, fixture(v3Name, [partial]));
+      assert.equal(store.countEvents().total, 1080);
+      await scan(store, fixture(v3Name, [wrapper()]));
+      assert.equal(store.countEvents().n, 2);
+      store.dropStaleCodexRows('native', join(root, 'native.jsonl'), 9);
+      await native(store);
+      assert.equal(store.countEvents().total, 1100);
+    });
+    await check('缺身份、非本地提供方、用量冲突或不同设备时保留两份证据', async () => {
+      for (const [rec, output, device] of [
+        [wrapper('local-codex', null)], [wrapper(null)], [wrapper('other')], [wrapper('local-codex', response + 'b')],
+        [wrapper(), 99], [wrapper(), 100, 'vps'],
+      ]) {
+        const store = makeStore();
+        await native(store, response, output);
+        const staged = store.stageWrites({ device });
+        await scan(staged.store, fixture(v3Name, [rec]));
+        staged.replay();
+        assert.equal(store.countEvents().n, 2);
+      }
+    });
+    await check('另一台设备的同键副本不能代替本机补记响应身份', async () => {
+      const store = makeStore();
+      await native(store, null);
+      await scan(store, fixture(v3Name, [wrapper()]));
+      const staged = store.stageWrites({ device: 'vps' });
+      await native(staged.store);
+      staged.replay();
+      assert.equal(store.countEvents().n, 2);
+      assert.equal(store.db.prepare("SELECT trace_id FROM events WHERE tool='codex'").get().trace_id, null);
+    });
+    await check('DSH 早期行晚到身份可补齐；失败回滚、缺源恢复及提供方重置', async () => {
+      const store = makeStore();
+      const paths = [fixture(oldName, [chunk()]), fixture(v3Name, [wrapper()])];
+      await scan(store, paths[0]);
+      await native(store);
+      assert.equal(store.countEvents().n, 2);
+      store.db.exec('BEGIN');
+      await scan(store, paths[1]);
+      assert.equal(store.countEvents().n, 1);
+      store.db.exec('ROLLBACK');
+      assert.equal(store.countEvents().n, 2);
+      await scan(store, paths[1]);
+      assert.equal(store.countEvents().n, 1);
+      store.dropStaleCodexRows('native', join(root, 'native.jsonl'), 9);
+      assert.equal(total(store), 1100);
+      await native(store);
+      assert.equal(store.countEvents().n, 1);
+      const plain = wrapper(null);
+      await scan(store, fixture(v3Name, [
+        { type: 'request/header', data: { header: { config: { provider: 'local-codex' } } } },
+        { type: 'request/header', data: { header: { config: {} } } }, plain,
+      ]), 'another-session');
+      assert.equal(store.countEvents().n, 2);
+    });
     await check('chunk + message 的时间差 1ms，仍只算一次请求；reasoning 不再加一次', async () => {
       const store = makeStore();
       const path = fixture(oldName, [chunk(), message()]);

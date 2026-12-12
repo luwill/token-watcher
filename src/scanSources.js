@@ -1,0 +1,115 @@
+import { readdir, stat } from 'node:fs/promises';
+import path, { basename, dirname, join } from 'node:path';
+import { SOURCES } from './config.js';
+import { collectClaudeFile } from './collectors/claude.js';
+import { collectCcmrUsageFile } from './collectors/ccmrUsage.js';
+import { collectCodexFile } from './collectors/codex.js';
+import { collectZcodeDb } from './collectors/zcode.js';
+import { collectDshFile } from './collectors/dsh.js';
+import { collectWorkbuddyFile } from './collectors/workbuddy.js';
+import { collectGrokFile } from './collectors/grok.js';
+import { collectPiFile } from './collectors/pi.js';
+import { collectOpencodeDb } from './collectors/opencode.js';
+import { collectAntigravityFile } from './collectors/antigravity.js';
+import { collectKimiFile } from './collectors/kimi.js';
+import { collectQoderFile } from './collectors/qoder.js';
+import { collectDoubaoFile } from './collectors/doubao.js';
+import { collectHermesDb } from './collectors/hermes.js';
+
+// 文件版本统一由调度器写入，解析器只需提供自己跨扫描需要的状态。
+const collectors = {
+  claude: collectClaudeFile, ccmrUsage: collectCcmrUsageFile, codex: collectCodexFile,
+  zcode: collectZcodeDb, dsh: collectDshFile, workbuddy: collectWorkbuddyFile,
+  grok: collectGrokFile, pi: collectPiFile, opencode: collectOpencodeDb,
+  antigravity: collectAntigravityFile, kimi: collectKimiFile, qoder: collectQoderFile,
+  doubao: collectDoubaoFile, hermes: collectHermesDb,
+};
+
+export async function collectSource(collector, store, args) {
+  const result = await collectors[collector](store, args);
+  if (!result.skip) {
+    result.state = { ...result.state, _v: args.version };
+    if (collector === 'ccmrUsage') result.state.pending = result.settleAt > 0;
+  }
+  return result;
+}
+
+/**
+ * 同步盘冲突副本（Dropbox「name (1).ext」、Syncthing「name.sync-conflict-*.ext」）
+ * 内容与原文件相同，但按文件名派生去重键的源（codex 的键含 rollout 茎名）会因改名
+ * 整份双计；按消息 id 去重的源虽天然免疫，也没必要扫两遍——枚举阶段统一跳过。
+ */
+const isSyncConflict = (name) => name.includes('.sync-conflict-') || / \(\d+\)\.(?:[^.]+|jsonl\.zstd?)$/i.test(name);
+
+// Keep one dashboard source per tool. Only the scanner splits the two stores.
+export function* scanSources() {
+  for (const source of SOURCES) {
+    yield source;
+    // 网关用量日志排在 transcript 之后：同一轮里先入库落盘的响应，补记时才看得到它们
+    if (source.usageLog) {
+      yield { ...source, journal: true, roots: [source.usageLog], collector: 'ccmrUsage', version: 2, usageLog: undefined };
+    }
+  }
+}
+
+async function* walkByExt(root, match, descend, unreadable) {
+  let entries;
+  try { entries = await readdir(root, { withFileTypes: true }); }
+  catch (err) { unreadable(err); return; }
+  for (const e of entries) {
+    const p = join(root, e.name);
+    if (e.isDirectory() && (!descend || descend(p))) yield* walkByExt(p, match, descend, unreadable);
+    else if (e.isFile() && !isSyncConflict(e.name) && match(e.name, p)) yield p;
+  }
+}
+
+/** 同一次 stat 用于根的类型检查、枚举和单文件源的游标比较。 */
+export async function* enumerate(source, roots, unreadable) {
+  let match = source.match || (n => n.endsWith('.jsonl'));
+  if (source.kind === 'zst') match = n => n.endsWith('.zst') || n.endsWith('.zstd');
+  if (source.kind === 'leveldb') {
+    // 仅限 IndexedDB 里的表、WAL 和外置值，跳过同一 root 下其它 LevelDB。
+    match = (n, p) => dirname(p).endsWith('.indexeddb.leveldb')
+      ? /\.(ldb|sst)$/.test(n) || /^\d{6}\.log$/.test(n)
+      : /\.indexeddb\.blob[\\/]/.test(p);
+  }
+  for (const [root, info] of roots) {
+    if (info.isFile()) { yield [root, null, info]; continue; }
+    for await (const p of walkByExt(root, match, source.descend, unreadable)) {
+      // dsh 会话快照全同名，按父目录确定会话。
+      yield [p, source.kind === 'zst' ? basename(dirname(p)) : null];
+    }
+  }
+}
+
+/**
+ * path 是否归属 root：等于 root（sqlite 源的 root 就是库文件），或在 root 之下且以分隔符为界。
+ * 纯字符串前缀会让 `~/.foo` 认领 `~/.foo-bar` 的文件。pathMod 供测试注入 posix / win32。
+ */
+export function isUnderRoot(p, root, pathMod = path) {
+  const r = root.endsWith(pathMod.sep) ? root.slice(0, -pathMod.sep.length) : root;
+  return p === r || p.startsWith(r + pathMod.sep);
+}
+
+// 多个候选根可以只存在一处。缺少目录也可能是镜像未到或外置盘未挂载。
+export async function liveRootsOf(source, st, unreadable) {
+  const roots = new Map();
+  for (const root of source.roots) {
+    let info;
+    try { info = await stat(root); }
+    catch (err) {
+      if (err.code === 'ENOENT') st.roots_missing++;
+      else unreadable(err);
+      continue;
+    }
+    const valid = info.isFile() ? source.kind === 'sqlite' || source.kind === 'jsonl'
+      : info.isDirectory() && source.kind !== 'sqlite' && !source.journal;
+    if (!valid) {
+      unreadable({ code: info.isDirectory() ? 'EISDIR' : 'ENOTDIR' });
+      continue;
+    }
+    roots.set(root, info);
+  }
+  st.roots_found += roots.size;
+  return roots;
+}
