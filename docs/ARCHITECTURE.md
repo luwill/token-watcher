@@ -123,7 +123,7 @@ Codex 同时读取 `.jsonl`、`.jsonl.zst` 与 `.jsonl.zstd`。压缩日志按�
   `compacted`；随后的 token_count 累计值不动，`last` 回报的是压缩后的上下文大小。按
   `codex:resp:<response_id>` 去重（全局唯一，重放与副本自动幂等）。其余 `token_usage_record`
   与 token_count 说的是同一次请求，不另计
-- 普通事件键含文件内序号。v7 到 v8 只补响应摘要，保留原有历史。普通日志原地重写、截短或
+- 普通事件键含文件内序号。v6 到 v8 逐请求核对旧分项并修正缓存写入口径，v7 到 v8 补响应摘要。两种迁移均保留旧日志缺失的历史。普通日志原地重写、截短或
   在新路径找到同名历史时，按同一 rollout 的会话、时间与用量核对，避免短副本冲掉尾部或复用序号。
   需要重建旧计量规则的场景仍在采集事务内调用 `dropStaleCodexRows`，已采集的同名副本受保护。
 - 模型名版本漂移：新格式在 `thread_settings_applied.thread_settings.model`，旧格式在 `turn_context.payload.model`；续写文件两者皆无 → 按 `session_meta.parent_thread_id` 继承链回填（dedup 只防重插不更新旧行，需显式 UPDATE）

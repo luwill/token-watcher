@@ -99,8 +99,12 @@ export async function collectCodexFile(store, { path, fileId, offset, state, ver
       dedup_key: dedupKey,
     };
     if (responseId) event.trace_id = responseTrace(responseId);
-    if (rewriteKey && !dedupKey.startsWith('codex:resp:')) event.dedup_key = rewriteKey(event);
-    const added = store.insertEvent(event);
+    // 公开版 1.9.8 (v6) 未拆出缓存写入。旧日志晚到、移位或重新挂载时也要能认领原行。
+    const oldInput = Math.max(d.i - d.c, 0);
+    const oldTotal = d.i > 0 ? d.i + d.o : Math.max(d.tt, 0);
+    const v6 = oldInput !== fresh || oldTotal !== event.total_tokens ? { input: oldInput, total: oldTotal } : null;
+    if (rewriteKey && !dedupKey.startsWith('codex:resp:')) event.dedup_key = rewriteKey(event, v6);
+    const added = store.insertEvent(event, v6);
     const ms = timing ? timing.end - timing.start : NaN;
     if (ms > 0 && ms <= MAX_DURATION_MS) store.noteDuration('codex', event.dedup_key, ms);
     return added;

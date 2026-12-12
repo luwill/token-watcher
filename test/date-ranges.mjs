@@ -45,6 +45,8 @@ export async function testDateRanges(ok) {
           assert.equal(localRangeStart(0, now), 0);
           assert.deepEqual(dayBounds('2026-02-30'), [0, 0]);
           const db = new DatabaseSync(':memory:');
+          // Windows 的 SQLite 使用系统时区，未必跟随 Node 子进程的 IANA TZ。按显式时区独立核对。
+          const calendar = new Intl.DateTimeFormat('sv-SE', { timeZone: ${JSON.stringify(tz)}, year: 'numeric', month: '2-digit', day: '2-digit' });
           const query = db.prepare('SELECT ' + localDaySql(db) +
             " AS day, date(ts/1000,'unixepoch','localtime') AS expected FROM (SELECT ? AS ts)");
           for (let i = -7; i <= 0; i++) {
@@ -52,7 +54,8 @@ export async function testDateRanges(ok) {
             const end = localDayStart(now, i + 1);
             for (const ts of [start - 1, start, start + 1, start + 3 * 3600000, end - 1, end, start]) {
               const { day, expected } = query.get(ts);
-              assert.equal(day, expected);
+              assert.equal(day, calendar.format(ts));
+              if (process.platform !== 'win32') assert.equal(day, expected);
               if (ts >= start && ts < end) assert.deepEqual(dayBounds(day), [start, end]);
             }
           }

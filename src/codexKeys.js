@@ -36,7 +36,7 @@ export function codexRewriteKeys(db, stem, state) {
   const prefix = `codex:file:${stem}`;
   // 两笔同毫秒请求可能分两轮读到，保留最后一毫秒用过的键。上限避免异常时间戳撑大游标。
   const used = new Set(state.rewriteTail?.keys);
-  return event => {
+  return (event, v6) => {
     const key = canonicalCodexKey(event.dedup_key);
     const usage = [event.session_id, event.input_tokens, event.cached_input, event.cache_write,
       event.output_tokens, event.reasoning_tokens, event.total_tokens];
@@ -45,6 +45,12 @@ export function codexRewriteKeys(db, stem, state) {
     const matches = exact?.length === 1 ? exact :
       old.all(event.ts, prefix + ':', prefix + ';', ...usage).filter(r =>
         !used.has(r.dedup_key) && (!event.trace_id || !r.trace_id || r.trace_id === event.trace_id));
+    if (!matches.length && v6) {
+      // 仅接受同一毫秒、同会话、各分项都与 v6 算法一致且尚未绑定响应摘要的行。
+      const legacy = old.all(event.ts, prefix + ':', prefix + ';', event.session_id, v6.input,
+        event.cached_input, event.cache_write, event.output_tokens, event.reasoning_tokens, v6.total);
+      for (const row of legacy) if (!row.trace_id && !used.has(row.dedup_key)) matches.push(row);
+    }
     // 同一毫秒的两笔相同用量不能合并。已知响应 ID 优先，v7 无摘要行仍可按原键认领。
     const match = matches.find(r => event.trace_id && r.trace_id === event.trace_id)
       ?? matches.find(r => r.dedup_key === key) ?? matches[0];

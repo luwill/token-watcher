@@ -1,6 +1,7 @@
 import { appendFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import zlib from 'node:zlib';
 import { SOURCES } from '../src/config.js';
 import { Scanner } from '../src/scanner.js';
 import { scanCursor } from '../src/scanCursor.js';
@@ -151,6 +152,43 @@ export async function testScanRewrite(ok) {
     const restoredArchive = await scanCursor(v8, { size: 7, mtime_ms: 1, state_json: '{"_v":8,"rewritten":true}' },
       'moving.jsonl.zst', { size: 8, mtimeMs: 2 });
     ok('已按保留历史方式升级的压缩副本后续变化仍保留历史', restoredArchive?.rewritten === true);
+
+    // 公开版 1.9.8 的 v6 把缓存写入同时算进新输入，且未识别另列写入的总量。
+    // 直接种入旧行，避免用当前的采集器假冒旧版本。
+    for (const compressed of [false, true]) {
+      if (compressed && !zlib.zstdCompressSync) continue;
+      const sid = compressed ? 'legacy-zst' : 'legacy-plain';
+      const path = join(newDir, sid + (compressed ? '.jsonl.zst' : '.jsonl'));
+      const key = n => `codex:file:${sid}:${n}`;
+      for (const n of [1, 2, 3]) store.insertEvent({
+        tool: 'codex', session_id: sid, ts: Date.parse(stamp(n)), dedup_key: key(n),
+        input_tokens: 80, cached_input: 20, cache_write: 10, output_tokens: 5, total_tokens: 105,
+      });
+      store.insertToolCall({ tool: 'codex', session_id: sid, ts: Date.parse(stamp(4)),
+        name: 'shell', dedup_key: `codex:tc:file:${sid}:tail` });
+      store.saveFile({ path, tool: 'codex', session_id: sid, size: 2048, offset: compressed ? 0 : 2048,
+        mtime_ms: 1, state_json: JSON.stringify({ _v: 6, seq: 3 }) });
+      const event = (n, total) => line({ type: 'event_msg', timestamp: stamp(n), payload: {
+        type: 'token_count', info: { total_token_usage: { input_tokens: 100 * n },
+          last_token_usage: { input_tokens: 100, cached_input_tokens: 20, cache_write_input_tokens: 10,
+            output_tokens: 5, total_tokens: total } },
+      } });
+      const snapshot = (data, n) => write(path, compressed ? zlib.zstdCompressSync(Buffer.from(data)) : data, n);
+      const rows = () => store.db.prepare(`SELECT dedup_key, input_tokens, total_tokens FROM events
+        WHERE session_id = ? ORDER BY ts`).all(sid);
+      snapshot(event(2, 115), 30);
+      const first = await scan(), initial = rows();
+      ok(`${sid} v6→8 截短后按旧用量核对移位请求，保留缺失历史和工具调用`,
+        first.inserted === 0 && initial.length === 3 && initial[1].dedup_key === key(2) &&
+        initial[1].input_tokens === 80 && initial[1].total_tokens === 115 && state(path)._v === 8 &&
+        store.db.prepare('SELECT COUNT(*) n FROM tool_calls WHERE session_id=?').get(sid).n === 1);
+      snapshot(event(1, 105) + event(2, 115), 31);
+      const replay = await scan(), corrected = rows();
+      ok(`${sid} v6 旧行恢复时扣除输入中已含的写入，重复重读不新增`,
+        replay.inserted === 0 && corrected.length === 3 && corrected[0].dedup_key === key(1) &&
+        corrected[0].input_tokens === 70 && corrected[0].total_tokens === 105 && history(sid) === 325 &&
+        !(await scan()).inserted);
+    }
 
     // 在解压前验证枚举，未安装 zstd 的环境也能覆盖两种压缩后缀。
     const synced = join(root, 'synced');

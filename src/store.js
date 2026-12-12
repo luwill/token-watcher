@@ -33,6 +33,10 @@ export class Store {
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
     this._repairKimiSession = this.db.prepare(`UPDATE events SET session_id = ?, project = COALESCE(?, project)
       WHERE dedup_key = ? AND tool = 'kimi' AND session_id = 'agents'`);
+    this._repairCodexV6 = this.db.prepare(`UPDATE events SET input_tokens = ?, total_tokens = ?
+      WHERE dedup_key = ? AND tool = 'codex' AND trace_id IS NULL AND ts = ? AND session_id = ?
+        AND input_tokens = ? AND cached_input = ? AND cache_write = ? AND output_tokens = ?
+        AND reasoning_tokens = ? AND total_tokens = ?`);
     // 去重命中时的补登：同一次 API 响应可能被拆成多行写入（Claude Code transcript 按
     // content block 分行），input/cached 每行重复，只有终结块带真实 output_tokens，
     // 先到的行是 0。ccmr 网关还不写 requestId，四个 block 会塌成同一个 dedup_key，
@@ -119,7 +123,7 @@ export class Store {
     return local;
   }
 
-  insertEvent(e) {
+  insertEvent(e, codexV6 = null) {
     const dedupKey = e.tool === 'codex' ? canonicalCodexKey(e.dedup_key) : e.dedup_key;
     const r = this._insertEvent.run(
       e.ts, e.tool, e.model ?? null, e.session_id ?? null, e.project ?? null,
@@ -135,6 +139,11 @@ export class Store {
     }
     if (e.tool === 'kimi' && e.session_id && e.session_id !== 'agents') {
       this._repairKimiSession.run(e.session_id, e.project ?? null, dedupKey);
+    }
+    // 在回放事务内再次核对旧分项。保留旧行的设备、耗时和其他已补齐信息。
+    if (e.tool === 'codex' && codexV6) {
+      this._repairCodexV6.run(e.input_tokens, e.total_tokens, dedupKey, e.ts, e.session_id, codexV6.input,
+        e.cached_input, e.cache_write, e.output_tokens, e.reasoning_tokens, codexV6.total);
     }
     // 已存在同 key 的行：若这条携带更多输出，说明先到的是同一次响应的前置分片，补齐它
     this._supersedeEvent.run(
@@ -448,7 +457,7 @@ export class Store {
     const current = siblings.some((f) => {
       try {
         const v = JSON.parse(f.state_json)?._v;
-        return v === version || (version === 8 && v === 7); // v8 只补响应摘要，v7 的键仍有效
+        return v === version || (version === 8 && (v === 6 || v === 7)); // v6、v7 均按请求迁移
       } catch { return false; }
     });
     if (current) return false;

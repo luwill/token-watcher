@@ -48,8 +48,8 @@ export async function scanCursor(src, row, path, stat) {
   // WAL 可在主库时间不变时增长。网关待结算条目、晚到元数据也必须重试。
   if (src.kind !== 'sqlite' && current && unchanged && !pending) return null;
   if (src.collector === 'codex' && src.version === 8) {
-    // v8 只补响应摘要。迁移中的短副本不能清掉已消失的 v7 历史，后续重读同一压缩副本也一样。
-    if (prev?._v === 7 || (compressed && prev?.rewritten)) return { offset: 0, rewritten: true };
+    // v6 的缓存写入分项按实际重读到的请求修正，v7 只补响应摘要。短副本不能清掉缺失的历史。
+    if (prev?._v === 6 || prev?._v === 7 || (compressed && prev?.rewritten)) return { offset: 0, rewritten: true };
     // 路径初见也可能是搬移或重新挂载，旧路径的游标甚至可能已清理。
     if (!row) return { offset: 0, checkHistory: true };
   }
