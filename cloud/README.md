@@ -81,8 +81,10 @@ npm run deploy
 本地回归：仓库根目录 `npm test`（合成 SQLite + Worker SQL 协议验证）。
 运行时验证：`npx wrangler d1 execute token-watcher-leaderboard --local --file=schema.sql`，
 再执行 `npx wrangler dev --local --test-scheduled`。只使用合成数据。
-线上烟测：`node smoke.mjs <worker-url> <receipt.json>`，会写入一条合成记录；
-测试结束后通过 Wrangler 执行 receipt 中的精确 `cleanup_sql`，再验证该 ID 不在榜。
+线上烟测 `node smoke.mjs <worker-url> <receipt.json>` 会为一个新的合成 ID 写入玩家行和当天记录。
+脚本故意提交不同的周、月总量，验收时三种榜单都应只计入当天的 1,234 tokens。
+无论验收成功或失败，在确认回执中的目标实例和合成 ID 后，通过 Wrangler 执行回执中的
+`cleanup_sql`，再核对 `daily` 和 `players` 都没有该 ID 的记录。定时任务也会清理孤立的按天记录。
 
 ## 自托管
 

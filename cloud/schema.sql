@@ -7,8 +7,8 @@ CREATE TABLE IF NOT EXISTS players (
   day TEXT,                                -- UTC 自然日 YYYY-MM-DD
   day_tokens INTEGER NOT NULL DEFAULT 0,
   day_requests INTEGER NOT NULL DEFAULT 0,
-  week_tokens INTEGER NOT NULL DEFAULT 0,
-  month_tokens INTEGER,                   -- 滚动 30 天；NULL 表示旧客户端未上报
+  week_tokens INTEGER NOT NULL DEFAULT 0,  -- 服务端按 daily 累计含今天的 7 个 UTC 自然日
+  month_tokens INTEGER,                   -- 同上，累计 30 个 UTC 自然日，兼容早期可空列
   roi_ratio REAL,                          -- 订阅 ROI 比值（只存 ×N，不存金额）
   models_json TEXT,                        -- [[模型, 占比%], ...] ≤8 条
   models_by_period_json TEXT,              -- {day, week, month}: 各周期主力模型与占比
