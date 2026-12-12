@@ -25,9 +25,16 @@ export async function collectXxxFile(store, { tool, path, fileId, offset, state,
 }
 ```
 
-   要点：模型名过 `normalizeModel()`；`dedup_key` 全局唯一且重放幂等；若用 state 保存跨次解析状态，**必须写入 `_v = version`**（否则常驻服务每轮全量重扫）
+   模型名过 `normalizeModel()`，`dedup_key` 全局唯一且重放幂等。跨次解析状态放入 `state`，
+   `src/scanSources.js` 的 `collectSource` 在成功后统一写入 `_v`。SQLite 读取暂时失败时用
+   `src/collectors/sqlite.js` 的 `readSqlite` 返回 `skip` 和固定错误码，保留旧游标并在下轮重试。
 
-3. **注册**（`src/config.js` 的 `SOURCES`）：tool 名、roots、kind（`jsonl`/`sqlite`/`zst`）、collector、version
+   如果采集器需要新的 Store 写方法，在 `src/collectorWrites.js` 登记。仅新增用量事件的写法设置
+   `countEvent`，返回实际新增行数。按首个参数的 `dedup_key` 直接标记设备时设置 `tagTable`。
+   委托给 `insertEvent` 的方法由内层标记实际写入的键。补测回放、重复扫描、设备归属和游标失败回滚。
+
+3. **注册**。在 `src/config.js` 的 `SOURCES` 配置 tool、roots、kind、collector 和 version。
+   文件采集器还须在 `src/scanSources.js` 的 `collectors` 表中登记对应函数。
 4. **前端登记**：`web/lib/theme.js` 的 `TOOL_COLORS`/`TOOL_LABEL` 各加一项，`web/style.css` 加 badge 配色。
    配色别凭眼挑：新色要在深色底上与既有各色算 CIEDE2000（含红盲/绿盲模拟），标准是
    **加入后全集的最差配对不比现状更差**。测试里有一条断言会拦住"加了源却忘了登记配色/标签"。

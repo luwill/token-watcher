@@ -8,20 +8,53 @@
 bin/tokenwatcher.js      CLI（scan / serve / today）+ 一次性目录迁移
 src/
   config.js              数据源注册表（kind + collector + version）
-  store.js               SQLite（node:sqlite）：events / files游标 / quota / rates / tool_calls / balance_history
-  scanner.js             按源类型枚举 + 增量扫描 + FSEvents + 版本回填 + resume链模型继承
-  server.js              HTTP API + SSE + 健康计算 + Claude 5h 推算 + 每日备份
+  collectorWrites.js     采集写入登记表（暂存、事件计数、设备标记）
+  storeSchema.js         SQLite 建表、索引、迁移与连接设置
+  store.js               事件写入、游标、去重、配额、费率与余额
+  localRequests.js       本机 Codex 与 DSH 响应核对、归档和恢复
+  scanSources.js         数据源展开、文件枚举、采集分派与版本戳
+  scanCursor.js          JSONL 文件身份、已读区摘要与重读策略
+  scanner.js             增量扫描、事务回放、文件监听与续写模型继承
+  server.js              HTTP API、SSE 与每日备份
+  summary.js             面板汇总、跨连接写入检测与 Claude 5h 推算
+  historyCache.js        按连接、设备和时间窗口缓存历史分组
+  health.js              面板和 doctor 共享的健康判断
   alerts.js              告警规则校验 / 原子配置存储 / 纯函数求值（web 与菜单栏共用）
   speed.js               模型测速：按模型汇总 duration_ms → 耗时 / 输出速度中位数与 P90
   balance.js             厂商余额轮询（DeepSeek/Kimi）
-  pricing.js             ccmr 费用折算 + 余额对账
+  priceBook.js           价目加载、模型匹配、单位价格选择
+  pricing.js             费用分组、折算与余额对账
   rates.js               WorkBuddy 积分费率自学习（最小二乘）
   models.js              模型名归一化（跨源大小写合并）
-  collectors/            每源一个适配器（claude / codex / zcode / dsh / workbuddy / grok / pi / opencode）
+  collectors/            各源适配器，SQLite 只读事务与水位校验共用 sqlite.js
 web/                     零构建前端（vanilla JS + ECharts UMD）
+  lib/heatmap.js         365 日热力图的分组、绘制与悬浮命中
 menubar/                 macOS 菜单栏 App（Swift/AppKit，需 .app bundle）
 ~/.tokenmeter/           运行时数据（库 / 备份 / pricing.json / 日志）
 ```
+
+## 首次升级和采集写入
+
+仅当 `~/.tokenmeter` 不存在时，CLI 才迁入 `~/.token-stats`，并立即重读扩展目录配置。
+`bar`、`uninstall-agent` 和非 macOS 的 `install-agent` 跳过迁移。
+旧库 `token-stats.db` 只在打开 Store 前且新库不存在时改名。两份目录或库并存时保留两份，优先使用新路径。
+
+扫描器异步解析文件期间，`Store.stageWrites()` 只记录已登记的写操作，代理返回 0。
+解析完成后，扫描器在同一同步事务里回放写入和更新文件游标，提交成功才累计新增事件数。
+覆盖旧值、补设备归属或写积分可触发刷新，但不增加事件数。回放即使抛错也要恢复之前的设备上下文。
+积分合计由 `creditSummary()` 提供。正常完成扫描后，`(await scanner.scanAll()).files` 是该轮枚举的文件总数。
+并发请求被跳过时只返回 `skippedConcurrent` 标记。健康面板按游标表分工具统计文件数。
+
+## 面板汇总与历史缓存
+
+先异步加载价格、订阅和告警配置，再同步读取用量。读取前后分别核对主库和已挂载私库的
+`data_version`。如有其他连接提交，在读事务内重新汇总一次。共享连接不会跨异步等待持有事务。
+本机私库只经显示视图参与合并，上传仍查询主库。最近 15 条先分库按时间索引取候选，再合并排序。
+
+以本地零点为分界，缓存历史分组，今日现查。模型榜先合并两段再取前十。近七天、本月和累计
+成本只缓存各计价分项，按当前单价和汇率重新折算。每个连接最多保留 96 项，超限淘汰最早插入项。
+跨零点、历史行变更或其他连接提交都会使缓存失效，读写事务内旁路缓存。
+自然日标签按毫秒时间戳的本地年月日生成，跨夏令时按日历推算边界。趋势图钻取使用完整日期。
 
 ## 归一化事件模型
 
@@ -90,9 +123,9 @@ Codex 同时读取 `.jsonl`、`.jsonl.zst` 与 `.jsonl.zstd`。压缩日志按�
   `compacted`；随后的 token_count 累计值不动，`last` 回报的是压缩后的上下文大小。按
   `codex:resp:<response_id>` 去重（全局唯一，重放与副本自动幂等）。其余 `token_usage_record`
   与 token_count 说的是同一次请求，不另计
-- 事件键是文件内序号，采集规则一变序号就错位，所以**整文件重扫 = 先清该文件旧行再重建**
-  （`store.dropStaleCodexRows`，与采集同一事务）。同名文件若有另一份已被当前版本采集过则不清、
-  只并入——否则一份只抄了前半截的旧副本会冲掉原文件的后半截
+- 普通事件键含文件内序号。v7 到 v8 只补响应摘要，保留原有历史。普通日志原地重写、截短或
+  在新路径找到同名历史时，按同一 rollout 的会话、时间与用量核对，避免短副本冲掉尾部或复用序号。
+  需要重建旧计量规则的场景仍在采集事务内调用 `dropStaleCodexRows`，已采集的同名副本受保护。
 - 模型名版本漂移：新格式在 `thread_settings_applied.thread_settings.model`，旧格式在 `turn_context.payload.model`；续写文件两者皆无 → 按 `session_meta.parent_thread_id` 继承链回填（dedup 只防重插不更新旧行，需显式 UPDATE）
 - `rate_limits` 为账号级配额快照，只保留全局最新（按 ts，与扫描顺序无关）。解析在 `src/codexQuota.js`：
   - **primary / secondary 是位置不是含义**，按 `window_minutes` 认窗口：plus 为 primary=300（5 小时）、
@@ -125,6 +158,12 @@ Codex 同时读取 `.jsonl`、`.jsonl.zst` 与 `.jsonl.zstd`。压缩日志按�
 键里带输入侧用量是为了让它只取决于记录自身：同一请求的各份副本输入必然相同（流式只会让输出增长，两个数据集共 2.1 万次请求的所有副本逐项一致），输入不同就是两次请求（如某一步失败后重试）。若改成"扫到冲突再区分"，两份快照的先后顺序不同就会得出不同的键。
 
 采集器 v4 强制重扫已有文件，并在同一文件事务中把实际读到的旧键替换为请求键，修正历史重复计数。只删除能由原始记录确认的旧行；源文件已经丢失或无法解压的旧用量暂时保留，不能自动保证这部分历史已去重。
+
+v5 与 Codex v8 核对本地包装请求。仅在来源明确为 `local-codex`、响应 ID 摘要相同、
+设备已知且一致、输入输出及缓存等分项一致、两侧各有一条可匹配的记录时，只统计原生记录。
+匹配的 DSH 规范化行保存到本地 `dsh_codex_pairs`，供原生记录重建时恢复。
+同一轮同一输入出现不同的有效响应 ID 时分别记账。同一响应后续补齐输出时更新旧行。
+单侧、缺 ID 或证据冲突的记录不做跨工具合并，`doctor` 提示可能重叠。真实上游是否提供可核对的 ID 仍需实测。
 
 ### WorkBuddy
 `~/.WorkBuddy/projects/<目录>/<会话>.jsonl`（Electron 版 transcript）：`message.usage`（input 含 cache）；`providerData` 携带真实模型名（sessions 表的 model 列只是别名如 fast-model）与 traceId。
@@ -164,11 +203,12 @@ Windows 下 `%LOCALAPPDATA%`（取自其可执行体内的字符串常量），�
   多开），时间戳较小的行可能晚提交
 - **part 仍按 rowid 水位**：工具块插入时已带 `tool` 名，后续更新不影响采集。但 `part` 随
   `message` `ON DELETE CASCADE`，session 还带 `revert` 列——删掉最大 rowid 后 SQLite 会把该号
-  让给下一条插入，新行的 rowid 就可能不大于水位而被静默跳过。故每轮先比 `MAX(rowid)`：表变短
-  即说明删过行，水位退回 0 整表重读（dedup 幂等）。残留边界：若"删行"与"插新行"之间一次扫描
-  都没发生，缩短信号会被错过，需靠 `SOURCES.version` 自增触发全量重扫补回
-- ZCode 的 `model_usage` 只追加、不改行，rowid 水位够用——同为 sqlite 源也不能照抄增量策略，
-  先确认那张表会不会删行、会不会原地更新
+  让给下一条插入。OpenCode v3、ZCode v3 和 Hermes v2 在只读事务中同时检查行号上界和旧边界记录的
+  身份摘要。边界消失、被替换或表缩短时从头重读。OpenCode 与 Hermes 的时间水位回看 60 秒，
+  上次锚点消失时补读更早的记录。锚点保持不变且在回看窗口外的历史改动仍可能漏掉。
+- ZCode 与 Hermes 的工具调用键在原编号之外加入会话、时间和工具名的摘要。读到可核对的记录时
+  才升级旧键。ZCode 使用物理 rowid，恢复快照时若重排 rowid，同一次调用可能再次计数。
+  同毫秒同名调用可能真实发生多次，不能只按时间与工具名清理旧记录。
 
 ### Kimi Code（官方 @moonshot-ai/kimi-code，本机实测）
 `~/.kimi-code/sessions/<wd 目录>/session_<uuid>/agents/<agent>/wire.jsonl`，字节游标增量。
@@ -237,13 +277,14 @@ App 自己的日志、缓存目录不产生文件行。
   folder/cwd 绝对路径 basename（含 `*_task_param` JSON 字符串内解析）；
 - **dedup_key = `<tool>:<conversation??'-'>:<identity>:<cwu sha1 前 16 hex>`**（identity =
   message_id/local_message_id/uniqueId，缺则也用 cwu 摘要）——字节相同的重写、WAL/.ldb 双份、
-  其他窗口 store 副本、scopes 撤销日志旧版全收成一条，元组变化即新请求。**v1（版本 1）键只有
-  3 段**，按 message_id 收成一条会少算：升版全量重扫时 `store.dropStaleDoubaoEvents(tool)` 删掉
-  `dedup_key NOT GLOB '*:*:*:*'` 的旧行（走 `idx_events_tool_ts`，对 v2 行永不匹配故可每文件重复调），
-  否则新旧口径并存双计；
-- **豆包工作任务结束即删记录** → 靠常驻扫描从 WAL 抓取；豆包 9 月冻结库一次性导入。
-  采集器升版会清 v1 键旧行后重扫，旧行若对应已被 App 删掉的记录则无处可补（实测两条
-  回复因此消失）——易失源的口径修正只能趁记录还在时做。
+  其他窗口 store 副本、scopes 撤销日志旧版全收成一条，元组变化即新请求。
+- **采集器 v3 沿用 v2 的四段键**。两个源升级时各重读可用文件一次。
+  v1 三段键仅记录一次回复的一个阶段，缺少 cwu 摘要。`insertDoubaoEvent` 根据本次读到的
+  四段键反查旧键，核对工具、会话、时间和用量。仅在已知模型、项目、设备均无冲突时原地换键。
+  两代键已并存时先核对两行，合并可确认的副本，和游标一起提交或回滚。
+- **缺源保留**。豆包工作任务结束后会删记录，需靠常驻扫描从 WAL 抓取。旧版按整个工具清理时曾有
+  两条回复无法补回。现在读到另一配置档不会清掉缺源历史。无法核对的旧行仍计入统计，
+  `doctor` 报告残留三段键和潜在重叠。若原文件已消失，本次升级无法恢复此前丢失的记录。
 - **健康表 stale 边界**：一条回复 >30 分钟时，文件持续重写而事件 ts 停在该回复的
   create_time，`max_mtime - last_event_ts > 30min` 触发 stale——与 kimi 的 error
   瞬时信号同类，属如实表象而非解析故障；下一条回复开始即自愈。
@@ -272,8 +313,9 @@ App 自己的日志、缓存目录不产生文件行。
 验证过的 `CREDIT_LIMIT:3/6`，其余组合如实显示 unit。team 版需要组织路由头，未实现
 不硬造。MCP 调用配额（1000 次/期）是纯本地源：`~/.zcode/v2/logs/*.log` 里
 `[usage-stats] 官方 MCP 额度响应` 行（6 小时新鲜窗，跨午夜看昨日），进 summary
-JSON 的 `quota.zcode.mcp`。陈旧度跟踪积分拉取时间：只有 MCP 日志更新时保留原快照
-ts，避免日志活跃把过期积分百分比刷成"新鲜"。离线跳过网络、日志照读。
+JSON 的 `quota.zcode.mcp`。同一条 `zcode-plan` 快照按积分和 MCP 各自的时间戳更新。
+离线或积分拉取失败时，更新的本地 MCP 日志仍可写入已有快照，积分时间保持不变。
+较晚返回的旧响应也不能覆盖较新的 MCP 记录。
 
 ## 计价：DeepSeek 的峰谷价
 
@@ -292,8 +334,13 @@ ts，避免日志活跃把过期积分百分比刷成"新鲜"。离线跳过网�
 - **增量三策略**：jsonl 字节游标（只推进到完整行尾，写入中的半行下次重读；UTF-8 跨块安全）/ sqlite 水位（只追加的表用 rowid，会原地更新的表用 `time_updated`）/ zst 快照重解析
 - **dedup 幂等**：所有事件带全局唯一 dedup_key，重复解析 INSERT OR IGNORE
 - **采集器版本号**：`SOURCES.version` 与 `files.state_json._v` 不符 → 自动全量重扫回填（用于采集逻辑升级，如新增工具调用提取）
-- **常驻进程版本戳**：collector 必须把 `_v` 写进 state，否则常驻服务每轮全量重扫（真实踩坑）
-- **健康自检**：解析错误（红）/ 文件 30 分钟内在写但无新事件（黄，格式漂移静默失败信号）/ 无数据（灰）
+- **版本与文件游标**。采集成功后由 `collectSource` 统一写入 `_v`。普通 JSONL 记录文件身份和 ctime，
+  追加时核对已读区首尾各 2 KiB，短文件核对完整已读区。等长改写、截短或替换后重读。
+  如果只改中段又同时增长，且两端采样未变，增量扫描可能无法发现。压缩日志按快照处理，
+  枚举时跳过同步冲突副本，包括 `.jsonl.zst` 和 `.jsonl.zstd` 的编号副本。
+- **健康自检**。按优先级依次判断解析失败 `error`、暂时不可读 `unavailable`、未找到根 `missing`、
+  无用量 `empty`、文件近期在写但事件滞后 `stale` 和正常 `ok`。读取失败保留旧游标和采集版本，
+  成功后清除错误。单独的健康变化只通知面板，不触发用量上报。
 - **卡死防线**（2026-09 用户实报：合盖睡眠后进程还在、端口开着、CPU 为 0，面板打不开也不再采集）：
   Node 的异步文件操作与域名解析（getaddrinfo）共用 libuv 线程池，默认 4 个线程。线程全卡在
   不返回的系统调用上时，扫描读不了目录、面板读不出页面，而主循环空闲——没有任何报错。
@@ -341,6 +388,9 @@ pending 按事件补正，不维护相邻轮的全局差分基线；Scanner 在 
 
 
 ## ECharts calendar + custom series 的三个坑（实踩记录，2026-09）
+
+热力图显示截至今天的 365 个本地日。每日按当天求和，每周按周一至周日汇总，首周纳入窗口前的同周数据。
+累计从最早记录算到该格日期。格子颜色与悬浮提示共用同一组值。
 
 在"GitHub 风格正方形热力图"上连续翻车的根因，贡献者改热力图前必读：
 
