@@ -417,9 +417,13 @@ export class Store {
   }
 
   insertToolCall(e, legacyKey) {
-    // 旧版只按库内编号去重，不同设备的编号可以相同。只有本次能核对的行才能换键。
-    if (legacyKey && (e.tool === 'zcode' || e.tool === 'hermes') &&
-        legacyKey.startsWith(e.tool + ':tc:') && e.dedup_key.startsWith(legacyKey + ':')) {
+    // 旧版只按库内编号去重，或 OpenCode v2 工具行先以 message_id:ordinal 占位、后补 call_id。
+    // 只有同一工具、同一会话、同名、同时间戳能核对上的旧行才原地换键。
+    const canRekey = legacyKey && legacyKey.startsWith(e.tool + ':tc:') && (
+      ((e.tool === 'zcode' || e.tool === 'hermes') && e.dedup_key.startsWith(legacyKey + ':')) ||
+      (e.tool === 'opencode' && e.dedup_key.startsWith('opencode:tc:') && e.dedup_key !== legacyKey)
+    );
+    if (canRekey) {
       const matches = row => row && row.tool === e.tool && row.session_id === (e.session_id ?? null) &&
         row.name === e.name && row.ts === e.ts;
       const old = this._toolByKey.get(legacyKey);

@@ -139,7 +139,8 @@ export const SOURCES = [
     roots: opencodeDbPaths(),
     kind: 'sqlite',
     collector: 'opencode',
-    version: 3, // 时间与行号水位均核对边界身份，补回删插之间未扫描的 part
+    version: 4, // v4: 兼容 OpenCode 2.5+ 的 v2 表结构（session_v2 / session_message / session_part）
+    watchRecursive: false, // ~/.local/share/opencode 含 log/repos/shell，只监听直接子项（db 与 -wal）
   },
   {
     tool: 'antigravity',

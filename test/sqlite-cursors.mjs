@@ -146,6 +146,62 @@ export async function testSqliteCursors(ok, procHome) {
           history().join() === 'cursor-a,cursor-b,cursor-c,cursor-d,cursor-e' && totals.n === 5 && totals.total === 50);
       } finally { db.close(); }
     }
+
+    // SQLite 目录监听：对未显式设 watchRecursive 的 zcode 与 opencode 均强制非递归，
+    // 忽略 -shm、同目录日志与子目录同名库，仅响应直接子项的主库及 -wal/-journal（含 Buffer / 空回退）。
+    {
+      const watchCalls = [];
+      const watchStub = (dir, opts, cb) => {
+        const listener = typeof opts === 'function' ? opts : cb;
+        const options = typeof opts === 'function' ? {} : opts;
+        const entry = { dir, options, listener, closed: false, on() { return this; }, close() { this.closed = true; } };
+        watchCalls.push(entry);
+        return entry;
+      };
+      const zDir = join(root, 'zcode-watch'), ocDir = join(root, 'opencode-watch'), cdxDir = join(root, 'codex-watch');
+      mkdirSync(zDir, { recursive: true });
+      mkdirSync(ocDir, { recursive: true });
+      mkdirSync(cdxDir, { recursive: true });
+      const zPath = join(zDir, 'db.sqlite'), ocPath = join(ocDir, 'opencode.db');
+      SOURCES.splice(0, SOURCES.length,
+        { ...sources.find(s => s.tool === 'zcode'), roots: [zPath] },
+        { ...sources.find(s => s.tool === 'opencode'), roots: [ocPath] },
+        { ...sources.find(s => s.tool === 'codex'), roots: [cdxDir] },
+      );
+      const watchScanner = new Scanner(store, { watch: watchStub });
+      try {
+        watchScanner.startWatching();
+        assert.equal(watchCalls.length, 3);
+        const [zw, ow, cw] = watchCalls;
+        const triggeredBy = (w, filename) => {
+          clearTimeout(watchScanner._debounceTimer);
+          watchScanner._debounceTimer = null;
+          w.listener('change', filename);
+          const armed = watchScanner._debounceTimer !== null;
+          clearTimeout(watchScanner._debounceTimer);
+          watchScanner._debounceTimer = null;
+          return armed;
+        };
+        const caseInsensitive = process.platform === 'darwin' || process.platform === 'win32';
+        ok('SQLite 源非递归过滤 -shm / 日志 / 子路径，目录型 JSONL 源保留递归嵌套路径触发',
+          zw.dir === zDir && zw.options.recursive === false &&
+          ow.dir === ocDir && ow.options.recursive === false &&
+          cw.dir === cdxDir && cw.options.recursive === true &&
+          triggeredBy(cw, '2026/12/21/rollout-1.jsonl') &&
+          triggeredBy(cw, '2026\\12\\21\\rollout-1.jsonl') &&
+          !triggeredBy(zw, 'db.sqlite-shm') && !triggeredBy(zw, 'sub/db.sqlite') &&
+          !triggeredBy(ow, 'opencode.db-shm') && !triggeredBy(ow, 'log') &&
+          !triggeredBy(ow, 'log/opencode.log') && !triggeredBy(ow, 'sub/opencode.db') &&
+          !triggeredBy(ow, 'sub\\opencode.db') && !triggeredBy(ow, 'other.db-wal') &&
+          triggeredBy(zw, 'db.sqlite') && triggeredBy(zw, Buffer.from('db.sqlite-wal')) &&
+          triggeredBy(ow, 'opencode.db') && triggeredBy(ow, 'opencode.db-wal') &&
+          triggeredBy(ow, 'opencode.db-journal') && triggeredBy(ow, null) &&
+          triggeredBy(ow, Buffer.alloc(0)) &&
+          triggeredBy(ow, 'OPENCODE.DB-WAL') === caseInsensitive);
+      } finally {
+        watchScanner.stop();
+      }
+    }
   } finally {
     SOURCES.splice(0, SOURCES.length, ...sources);
     scanner.stop();
