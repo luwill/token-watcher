@@ -84,6 +84,13 @@ CREATE TABLE IF NOT EXISTS tool_calls (
   dedup_key TEXT NOT NULL UNIQUE
 );
 CREATE INDEX IF NOT EXISTS idx_tool_calls_ts ON tool_calls(ts);
+-- 记录正式键对应的旧键/占位键（如 OpenCode v2 的 message_id:ordinal），使多快照「新 → 旧」逆序扫描也不重复入库。
+CREATE TABLE IF NOT EXISTS tool_call_aliases (
+  legacy_key TEXT NOT NULL,
+  dedup_key TEXT NOT NULL,
+  PRIMARY KEY (legacy_key, dedup_key)
+);
+CREATE INDEX IF NOT EXISTS idx_tool_call_aliases_dedup ON tool_call_aliases(dedup_key);
 `;
 
 /** 增量迁移：旧库补列、模型名归一（幂等，每次启动跑一遍，DISTINCT 很小） */

@@ -12,95 +12,183 @@ const UPDATED_LOOKBACK_MS = 60_000;
 /**
  * OpenCode 采集器：直接读 `opencode.db`（只读，可与其 WAL 并发）。
  *
- * - `message` 表逐条 assistant 消息 = 一次 API 调用；用量在 `data` 这列 JSON 的 `tokens`
- *   （实测：session 表的 tokens_* 聚合列 == 各 message 之和，故 message 级不重不漏）。
- * - `part` 表 `data.type='tool'` 是工具调用。
- * - message 按 time_updated 水位增量，part 按 rowid 水位增量；dedup_key 兜底幂等
- *   （版本升级触发全量重扫时不会重复计数）。
+ * 同时兼容两代三表结构（任一代存在部分表但缺表时抛错交由 parse_errors 报警）：
+ * - v1（OpenCode <2.5）：`session` / `message`（`$.role`、`$.modelID`）/ `part`（无 `time_updated`，按 rowid 水位）
+ * - v2（OpenCode 2.5+）：`session_v2` / `session_message`（`type` 列、`$.model.id`）/
+ *   `session_part`（`(message_id, ordinal)` 复合主键、带 `time_updated`，消息与工具行均"先插占位、完成后原地 UPDATE"）
  *
- * 口径：`tokens.total = input + output + cache.read + cache.write`，
- * 即 input 不含缓存、reasoning 已含在 output 内——与 Pi 相同，与库内公式同构。
+ * 口径：遵循项目统一的四项公式 `total = input + cache.read + cache.write + output`，
+ * `reasoning_tokens` 仅作信息列记录，不重复计入 `total`。
  */
+const field = (path) => `CASE WHEN json_valid(data) THEN json_extract(data, '${path}') END`;
+// SQLite json_extract 会把 JSON true/false 映射成 1/0，且超 MAX_SAFE_INTEGER 的 64 位整数在 node:sqlite
+// 读成 JS number 时会直接抛 ERR_OUT_OF_RANGE 中断整表扫描；在 SQL 层将整数转 TEXT、布尔标非法后交 JS 校验。
+const tokenField = (path) => `CASE
+  WHEN NOT json_valid(data) OR json_type(data, '${path}') IS NULL OR json_type(data, '${path}') = 'null' THEN NULL
+  WHEN json_type(data, '${path}') = 'integer' THEN CAST(json_extract(data, '${path}') AS TEXT)
+  WHEN json_type(data, '${path}') IN ('real', 'text') THEN json_extract(data, '${path}')
+  ELSE 'invalid'
+END`;
+
+const nonNegInt = (v) => {
+  if (v === null || v === undefined) return 0;
+  if (typeof v === 'number') return Number.isSafeInteger(v) && v >= 0 ? v : NaN;
+  if (typeof v === 'string' && /^\d+$/.test(v.trim())) {
+    const b = BigInt(v.trim());
+    return b <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(b) : NaN;
+  }
+  return NaN;
+};
+
+const SCHEMAS = [
+  {
+    session: 'session',
+    message: 'message',
+    part: 'part',
+    partMode: 'rowid',
+    msgKey: 'msgUpdatedAt',
+    partKey: 'partMaxRowid',
+    sessSql: 'SELECT directory, NULL AS model_id FROM session WHERE id = ?',
+    msgSelect: `SELECT id, session_id, time_created, time_updated,
+      ${field('$.role')} AS role, ${field('$.modelID')} AS model_id,
+      ${field('$.time.created')} AS created,
+      CASE WHEN json_valid(data) THEN json_type(data, '$.tokens') END AS tokens_type,
+      ${tokenField('$.tokens.input')} AS t_input, ${tokenField('$.tokens.output')} AS t_output,
+      ${tokenField('$.tokens.reasoning')} AS t_reasoning,
+      ${tokenField('$.tokens.cache.read')} AS t_cache_read, ${tokenField('$.tokens.cache.write')} AS t_cache_write
+    FROM message`,
+    partColumns: 'id, session_id, time_created',
+    partSelect: `SELECT * FROM (
+      SELECT id, session_id, time_created,
+        ${field('$.type')} AS type, ${field('$.tool')} AS name,
+        NULLIF(${field('$.callID')}, '') AS call_id, ${field('$.state.time.start')} AS started
+      FROM part WHERE rowid > ? AND rowid <= ? ORDER BY rowid
+    ) WHERE type = 'tool'`,
+  },
+  {
+    session: 'session_v2',
+    message: 'session_message',
+    part: 'session_part',
+    partMode: 'updated',
+    msgKey: 'v2MsgUpdatedAt',
+    partKey: 'v2PartUpdatedAt',
+    sessSql: `SELECT directory,
+      CASE WHEN json_valid(model) THEN json_extract(model, '$.id') END AS model_id
+    FROM session_v2 WHERE id = ?`,
+    msgSelect: `SELECT id, session_id, time_created, time_updated,
+      COALESCE(type, ${field('$.role')}) AS role,
+      COALESCE(${field('$.model.id')}, ${field('$.modelID')}) AS model_id,
+      ${field('$.time.created')} AS created,
+      CASE WHEN json_valid(data) THEN json_type(data, '$.tokens') END AS tokens_type,
+      ${tokenField('$.tokens.input')} AS t_input, ${tokenField('$.tokens.output')} AS t_output,
+      ${tokenField('$.tokens.reasoning')} AS t_reasoning,
+      ${tokenField('$.tokens.cache.read')} AS t_cache_read, ${tokenField('$.tokens.cache.write')} AS t_cache_write
+    FROM session_message`,
+    // v2 工具行同样会先插占位、执行后原地 UPDATE 并推进 time_updated。
+    // 时间戳直接使用不可变的 time_created 列，避免半成品首扫与终态重扫因 data 内字段后补而取到不同 ts；
+    // 若首扫时尚无 call_id 先以 message_id:ordinal 入库，后续补齐 call_id 时由 insertToolCall 原地换键。
+    partSelect: `SELECT (message_id || ':' || ordinal) AS id, session_id, time_created, time_updated,
+      COALESCE(type, ${field('$.type')}) AS type,
+      COALESCE(${field('$.name')}, ${field('$.tool')}) AS name,
+      NULLIF(COALESCE(call_id, ${field('$.id')}, ${field('$.callID')}), '') AS call_id,
+      time_created AS started
+    FROM session_part`,
+  },
+];
+
 export async function collectOpencodeDb(store, { tool, path, state, version }) {
   const st = { msgUpdatedAt: 0, partMaxRowid: 0, ...(state ?? {}), _v: version };
   return readSqlite(path, state, db => {
-    let inserted = 0;
-    const sessDir = db.prepare('SELECT directory FROM session WHERE id = ?');
-
-    /**
-     * data 列只在 SQLite 里取字段，不整列读进 JS：part.data 里是完整的工具输出（读到的文件、
-     * 命令输出），首次全量扫描时整表 .all() 会把几个 GB 的字符串一次性搬进堆里，
-     * 直接 OOM（StatementSync.All → ColumnToValue）。坏 JSON 交给 json_valid 挡掉：
-     * json_extract 遇到坏行会让整条查询报错，而旧逻辑只是跳过那一行。
-     */
-    const field = (path) => `CASE WHEN json_valid(data) THEN json_extract(data, '${path}') END`;
-
-    /**
-     * message 不能按 rowid 增量：assistant 消息是"先插后改"——开始生成就插入一行（tokens 全 0），
-     * 生成结束才原地 UPDATE 写入用量并刷新 time_updated。服务监听 -wal，生成过程中的写入
-     * 就会触发扫描，扫描几乎总落在"已插入、未完成"的窗口里：0 用量被跳过、rowid 水位却越过了它，
-     * 完成后的 UPDATE 再也读不到（实测 1.18.31 下漏掉八成消息）。按 time_updated 增量，
-     * 被改过的行会重新进入视野；也顺带免疫了 rowid 复用问题。
-     */
-    const msgs = recentRows(db, st, {
-      key: 'msgUpdatedAt', column: 'time_updated', lookback: UPDATED_LOOKBACK_MS, identity: m => m.id,
-      select: `SELECT id, session_id, time_created, time_updated,
-        ${field('$.role')} AS role, ${field('$.modelID')} AS model_id,
-        ${field('$.time.created')} AS created,
-        CASE WHEN json_valid(data) THEN json_type(data, '$.tokens') END AS tokens_type,
-        ${field('$.tokens.input')} AS t_input, ${field('$.tokens.output')} AS t_output,
-        ${field('$.tokens.reasoning')} AS t_reasoning,
-        ${field('$.tokens.cache.read')} AS t_cache_read, ${field('$.tokens.cache.write')} AS t_cache_write
-      FROM message`,
-    });
-    for (const m of msgs) {
-      // user 消息没有 tokens：跳过，不能记成 0 用量的事件
-      if (m.tokens_type !== 'object' || m.role !== 'assistant') continue;
-
-      const ts = Number(m.created) || Number(m.time_created) || 0;
-      if (!ts) continue;
-
-      const input = m.t_input || 0;
-      const cached = m.t_cache_read || 0;
-      const cacheWrite = m.t_cache_write || 0;
-      const output = m.t_output || 0;
-      const total = input + cached + cacheWrite + output;
-      if (total <= 0) continue;
-
-      const dir = sessDir.get(m.session_id)?.directory;
-      inserted += store.insertEvent({
-        ts,
-        tool,
-        model: normalizeModel(m.model_id),
-        session_id: m.session_id,
-        project: dir ? basename(dir) : null,
-        input_tokens: input,
-        cached_input: cached,
-        cache_write: cacheWrite,
-        output_tokens: output,
-        reasoning_tokens: m.t_reasoning || 0,
-        total_tokens: total,
-        dedup_key: `${tool}:${m.id}`,
-      });
+    const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(r => r.name));
+    const countPresent = (s) => [s.session, s.message, s.part].filter(t => tables.has(t)).length;
+    for (const s of SCHEMAS) {
+      const n = countPresent(s);
+      if (n > 0 && n < 3) throw new Error(`incomplete OpenCode schema (${s.session})`);
     }
+    const active = SCHEMAS.filter(s => countPresent(s) === 3);
+    if (!active.length) throw new Error('missing OpenCode session/message/part tables');
 
-    // part 会随 message 级联删除。只核对边界行的身份，避免读取大段工具输出。
-    const partWindow = rowidWindow(db, st, 'partMaxRowid', 'part', 'id, session_id, time_created');
-    const parts = iterate(db, `
-      SELECT * FROM (
-        SELECT id, session_id, time_created,
-          ${field('$.type')} AS type, ${field('$.tool')} AS name,
-          ${field('$.callID')} AS call_id, ${field('$.state.time.start')} AS started
-        FROM part WHERE rowid > ? AND rowid <= ? ORDER BY rowid
-      ) WHERE type = 'tool'`, partWindow.after, partWindow.top);
-    for (const p of parts) {
-      if (!p.name || typeof p.name !== 'string') continue;
-      const ts = Number(p.started) || Number(p.time_created) || 0;
-      if (!ts) continue;
-      store.insertToolCall({
-        ts, tool, name: p.name, session_id: p.session_id,
-        dedup_key: `${tool}:tc:${p.call_id || p.id}`,
+    let inserted = 0;
+    for (const schema of active) {
+      st[schema.msgKey] ??= 0;
+      st[schema.partKey] ??= 0;
+      const sessInfo = db.prepare(schema.sessSql);
+
+      /**
+       * data 列只在 SQLite 里取字段，不整列读进 JS：part.data 里是完整的工具输出（读到的文件、
+       * 命令输出），首次全量扫描时整表 .all() 会把几个 GB 的字符串一次性搬进堆里，
+       * 直接 OOM（StatementSync.All → ColumnToValue）。坏 JSON 交给 json_valid 挡掉。
+       */
+      const msgs = recentRows(db, st, {
+        key: schema.msgKey, column: 'time_updated', lookback: UPDATED_LOOKBACK_MS, identity: m => m.id,
+        select: schema.msgSelect,
       });
+      for (const m of msgs) {
+        if (m.tokens_type !== 'object' || m.role !== 'assistant') continue;
+
+        const ts = Number(m.created) || Number(m.time_created) || 0;
+        if (!ts) continue;
+
+        const input = nonNegInt(m.t_input);
+        const cached = nonNegInt(m.t_cache_read);
+        const cacheWrite = nonNegInt(m.t_cache_write);
+        const output = nonNegInt(m.t_output);
+        const reasoning = nonNegInt(m.t_reasoning);
+        if (![input, cached, cacheWrite, output, reasoning].every(Number.isSafeInteger)) continue;
+        const total = input + cached + cacheWrite + output;
+        if (!Number.isSafeInteger(total) || total <= 0) continue;
+
+        const sess = sessInfo.get(m.session_id);
+        const dir = sess?.directory;
+        inserted += store.insertEvent({
+          ts,
+          tool,
+          model: normalizeModel(m.model_id || sess?.model_id),
+          session_id: m.session_id,
+          project: dir ? basename(dir) : null,
+          input_tokens: input,
+          cached_input: cached,
+          cache_write: cacheWrite,
+          output_tokens: output,
+          reasoning_tokens: reasoning,
+          total_tokens: total,
+          dedup_key: `${tool}:${m.id}`,
+        });
+      }
+
+      if (schema.partMode === 'rowid') {
+        // v1 part 无 time_updated，沿用 rowid 边界核对以识别删尾复用。
+        const partWindow = rowidWindow(db, st, schema.partKey, schema.part, schema.partColumns);
+        const parts = iterate(db, schema.partSelect, partWindow.after, partWindow.top);
+        for (const p of parts) {
+          if (!p.name || typeof p.name !== 'string') continue;
+          const ts = Number(p.started) || Number(p.time_created) || 0;
+          if (!ts) continue;
+          const fallbackKey = `${tool}:tc:${p.id}`;
+          const dedupKey = p.call_id ? `${tool}:tc:${p.call_id}` : fallbackKey;
+          store.insertToolCall(
+            { ts, tool, name: p.name, session_id: p.session_id, dedup_key: dedupKey },
+            dedupKey !== fallbackKey ? fallbackKey : undefined,
+          );
+        }
+      } else {
+        // v2 session_part 带 time_updated，按时间水位回看覆盖原地补写，并对占位键支持原地转正。
+        const parts = recentRows(db, st, {
+          key: schema.partKey, column: 'time_updated', lookback: UPDATED_LOOKBACK_MS, identity: p => p.id,
+          select: schema.partSelect,
+        });
+        for (const p of parts) {
+          if (p.type !== 'tool' || !p.name || typeof p.name !== 'string') continue;
+          const ts = Number(p.started) || Number(p.time_created) || 0;
+          if (!ts) continue;
+          const fallbackKey = `${tool}:tc:${p.id}`;
+          const dedupKey = p.call_id ? `${tool}:tc:${p.call_id}` : fallbackKey;
+          store.insertToolCall(
+            { ts, tool, name: p.name, session_id: p.session_id, dedup_key: dedupKey },
+            dedupKey !== fallbackKey ? fallbackKey : undefined,
+          );
+        }
+      }
     }
     return { inserted, state: st };
   });

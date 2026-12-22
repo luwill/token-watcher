@@ -29,11 +29,12 @@ export async function scanOnce(store, { log, quiet = false } = {}) {
 }
 
 export class Scanner extends EventEmitter {
-  constructor(store, { log = () => {}, now = Date.now } = {}) {
+  constructor(store, { log = () => {}, now = Date.now, watch = watchCb } = {}) {
     super();
     this.store = store;
     this.log = log;
     this.now = now; // 网关日志的结算窗口按它判断；测试注入
+    this._watch = watch; // 文件监听实现；测试注入
     this._settleTimer = null;
     this.scanning = false;
     this.progress = 0; // 每处理一个文件 +1，卡死自检据此区分"慢"与"不动"
@@ -269,18 +270,33 @@ export class Scanner extends EventEmitter {
         const watchDir = src.kind === 'sqlite' || fileRoot ? dirname(root) : root;
         // 工具未安装或镜像尚未挂载时，目录可能不存在。
         if (!existsSync(watchDir)) continue;
-        // watchRecursive=false 的源（如 hermes：父目录 ~/.hermes 含 venv/缓存/日志达数 GB）
-        // 只监听父目录直接子项——其 -wal 文件本就是直接子项，无需递归整棵树（避免无关
-        // FSEvent 触发全源扫描）。周期性兜底扫描仍覆盖它。
-        const recursive = src.watchRecursive !== false;
+        // watchRecursive=false 的源及单库 sqlite 源（如 ~/.hermes 的 venv/缓存、~/.local/share/opencode
+        // 的 log/repos）只监听父目录直接子项——其主库与 -wal/-journal 本就是直接子项，无需递归整棵树。
+        const recursive = src.watchRecursive !== false && src.kind !== 'sqlite';
+        const rootBase = basename(root);
+        const fold = process.platform === 'darwin' || process.platform === 'win32'
+          ? (s) => s.toLowerCase()
+          : (s) => s;
+        const rootMatch = fold(rootBase);
         const onChange = (_event, filename) => {
-          if (fileRoot && filename && basename(String(filename)) !== basename(root)) return;
+          const raw = filename ? String(filename) : '';
+          if ((src.kind === 'sqlite' || fileRoot) && raw) {
+            // 单文件与单库监听只接受 watchDir 直接子项，排除子目录内的同名文件；目录型源不受此分支限制。
+            if (raw.includes('/') || raw.includes('\\')) return;
+            const name = fold(raw);
+            if (src.kind === 'sqlite') {
+              // 仅响应主库与 -wal/-journal 写入；忽略只读开关产生的 -shm 及同目录其他文件/日志目录变更
+              if (name !== rootMatch && name !== `${rootMatch}-wal` && name !== `${rootMatch}-journal`) return;
+            } else if (name !== rootMatch) {
+              return;
+            }
+          }
           this._scheduleScan();
         };
         let watcher;
-        try { watcher = watchCb(watchDir, { recursive }, onChange); }
+        try { watcher = this._watch(watchDir, { recursive }, onChange); }
         catch {
-          try { watcher = watchCb(watchDir, onChange); }
+          try { watcher = this._watch(watchDir, onChange); }
           catch (err) { onError(err); continue; }
         }
         watcher.on('error', onError);
