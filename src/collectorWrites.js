@@ -11,7 +11,7 @@ export const COLLECTOR_WRITES = {
   insertDshEvent:         { countEvent: true },
   insertDoubaoEvent:      { countEvent: true }, // 迁移时单独核对来源，冲突不得重标
   insertCcmrGatewayEvent: { countEvent: true },
-  insertToolCall:         { tagTable: 'tool_calls' },
+  insertToolCall:         {}, // 换键与别名核对后在 insertToolCall 内按实际匹配键标记设备
   insertCredit:           { tagTable: 'credit_usage' },
   saveQuota: {},
   noteDuration: {},

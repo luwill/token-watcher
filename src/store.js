@@ -106,6 +106,18 @@ export class Store {
     this._toolByKey = this.db.prepare('SELECT tool, session_id, name, ts, device FROM tool_calls WHERE dedup_key = ?');
     this._rekeyTool = this.db.prepare('UPDATE tool_calls SET dedup_key = ? WHERE dedup_key = ?');
     this._removeOldTool = this.db.prepare('DELETE FROM tool_calls WHERE dedup_key = ?');
+    this._insertToolAlias = this.db.prepare(
+      'INSERT OR IGNORE INTO tool_call_aliases (legacy_key, dedup_key) VALUES (?, ?)');
+    this._repointToolAliases = this.db.prepare(
+      'UPDATE OR IGNORE tool_call_aliases SET dedup_key = ? WHERE dedup_key = ?');
+    this._removeToolAliases = this.db.prepare('DELETE FROM tool_call_aliases WHERE dedup_key = ?');
+    this._formalToolsByAlias = this.db.prepare(`
+      SELECT t.dedup_key, t.tool, t.session_id, t.name, t.ts, t.device
+      FROM tool_call_aliases a
+      JOIN tool_calls t ON t.dedup_key = a.dedup_key
+      WHERE a.legacy_key = ?`);
+    this._tagToolDevice = this.db.prepare(
+      "UPDATE tool_calls SET device = ? WHERE dedup_key = ? AND device = 'unknown'");
     // device 列由上面的设备迁移创建。
     this._upgradeDoubao = this.db.prepare(`UPDATE events SET dedup_key = ?, device = ?,
       model = COALESCE(model, ?), project = COALESCE(project, ?) WHERE id = ?`);
@@ -417,33 +429,75 @@ export class Store {
   }
 
   insertToolCall(e, legacyKey) {
-    // 旧版只按库内编号去重，或 OpenCode v2 工具行先以 message_id:ordinal 占位、后补 call_id。
-    // 只有同一工具、同一会话、同名、同时间戳能核对上的旧行才原地换键。
+    const key = e.tool === 'codex' ? canonicalCodexKey(e.dedup_key) : e.dedup_key;
+    const matches = row => row && row.tool === e.tool && row.session_id === (e.session_id ?? null) &&
+      row.name === e.name && row.ts === e.ts;
+    const tagIfUnknown = (targetKey, row) => {
+      if (this._deviceContext && this._deviceContext !== 'unknown' && (!row || row.device === 'unknown')) {
+        this._tagToolDevice.run(this._deviceContext, targetKey);
+      }
+    };
+    const recordAlias = (fromKey, toKey) => {
+      this._repointToolAliases.run(toKey, fromKey);
+      this._removeToolAliases.run(fromKey);
+      this._insertToolAlias.run(fromKey, toKey);
+    };
+    // 旧版只按库内编号去重，或 OpenCode 工具行先以占位键入库、后补 call_id。
+    // 只有同一工具、同一会话、同名、同时间戳能核对上的行才原地换键或登记占位别名，使去重与扫描顺序无关。
     const canRekey = legacyKey && legacyKey.startsWith(e.tool + ':tc:') && (
-      ((e.tool === 'zcode' || e.tool === 'hermes') && e.dedup_key.startsWith(legacyKey + ':')) ||
-      (e.tool === 'opencode' && e.dedup_key.startsWith('opencode:tc:') && e.dedup_key !== legacyKey)
+      ((e.tool === 'zcode' || e.tool === 'hermes') && key.startsWith(legacyKey + ':')) ||
+      (e.tool === 'opencode' && key.startsWith('opencode:tc:') && key !== legacyKey)
     );
     if (canRekey) {
-      const matches = row => row && row.tool === e.tool && row.session_id === (e.session_id ?? null) &&
-        row.name === e.name && row.ts === e.ts;
       const old = this._toolByKey.get(legacyKey);
       if (matches(old)) {
-        const current = this._toolByKey.get(e.dedup_key);
+        const current = this._toolByKey.get(key);
         if (!current) {
-          this._rekeyTool.run(e.dedup_key, legacyKey);
+          this._rekeyTool.run(key, legacyKey);
+          recordAlias(legacyKey, key);
+          tagIfUnknown(key, old);
         } else if (matches(current)) {
           // 两代键同存时保留已知来源，设备冲突则保留证据。扫描器与游标一起提交。
           if (old.device === 'unknown' || old.device === current.device) {
             this._removeOldTool.run(legacyKey);
+            recordAlias(legacyKey, key);
+            tagIfUnknown(key, current);
           } else if (current.device === 'unknown') {
-            this._removeOldTool.run(e.dedup_key);
-            this._rekeyTool.run(e.dedup_key, legacyKey);
+            this._removeOldTool.run(key);
+            this._rekeyTool.run(key, legacyKey);
+            recordAlias(legacyKey, key);
+            tagIfUnknown(key, old);
           }
         }
         return 0;
       }
+      const changes = this._insertToolCall.run(e.ts, e.tool, e.name, e.session_id ?? null, key).changes;
+      if (changes) {
+        this._insertToolAlias.run(legacyKey, key);
+        tagIfUnknown(key, null);
+      } else {
+        const existing = this._toolByKey.get(key);
+        if (matches(existing)) {
+          this._insertToolAlias.run(legacyKey, key);
+          tagIfUnknown(key, existing);
+        }
+      }
+      return changes;
     }
-    return this._insertToolCall.run(e.ts, e.tool, e.name, e.session_id ?? null, e.tool === 'codex' ? canonicalCodexKey(e.dedup_key) : e.dedup_key).changes;
+    if (key.startsWith(e.tool + ':tc:')) {
+      const formal = this._formalToolsByAlias.all(key).find(matches);
+      if (formal) {
+        tagIfUnknown(formal.dedup_key, formal);
+        return 0;
+      }
+    }
+    const changes = this._insertToolCall.run(e.ts, e.tool, e.name, e.session_id ?? null, key).changes;
+    if (changes) tagIfUnknown(key, null);
+    else {
+      const existing = this._toolByKey.get(key);
+      if (matches(existing)) tagIfUnknown(key, existing);
+    }
+    return changes;
   }
 
   /**

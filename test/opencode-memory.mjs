@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
-import { SOURCES } from '../src/config.js';
+import { EXTRA_ROOTS, SOURCES } from '../src/config.js';
 import { Scanner } from '../src/scanner.js';
 import { Store } from '../src/store.js';
 import { collectOpencodeDb } from '../src/collectors/opencode.js';
@@ -322,6 +322,134 @@ export async function testOpencodeMemory(ok) {
         SOURCES.splice(0, SOURCES.length, ...saved);
         scanner.stop();
         store.close();
+      }
+    });
+
+    await check('v2 tool placeholder vs completed snapshots deduplicate to formal key regardless of scan order while preserving ID-less calls', async () => {
+      const olderDir = join(root, 'snap-old'), newerDir = join(root, 'snap-new');
+      const olderFile = join(olderDir, 'opencode.db'), newerFile = join(newerDir, 'opencode.db');
+      const otherFile = join(root, 'snap-other-session.db');
+      mkdirSync(olderDir, { recursive: true });
+      mkdirSync(newerDir, { recursive: true });
+
+      const baseParts = [
+        // Permanent ID-less tool call (different tool & timestamp)
+        ['vm1', 3, 'tool', null, T + 3, T + 10, { type: 'tool', name: 'bash', time: { created: T + 3 } }],
+        // Permanent ID-less tool call sharing the EXACT same session, tool name ('edit'), and timestamp (T + 5) as vm1:5
+        ['vm1', 6, 'tool', null, T + 5, T + 10, { type: 'tool', name: 'edit', time: { created: T + 5 } }],
+      ];
+      // Older mirror: vm1:5 in s2 has tool name 'edit', but neither call_id column nor JSON id/callID yet
+      makeV2Db(olderFile, {
+        parts: [
+          ...baseParts,
+          ['vm1', 5, 'tool', null, T + 5, T + 10, { type: 'tool', name: 'edit', time: { created: T + 5 } }],
+        ],
+      });
+      // Newer snapshot: vm1:5 in s2 has finalized call_id='c_upgraded'
+      makeV2Db(newerFile, {
+        parts: [
+          ...baseParts,
+          ['vm1', 5, 'tool', 'c_upgraded', T + 5, T + 240_000, {
+            type: 'tool', name: 'edit', id: 'c_upgraded',
+            time: { created: T + 5, ran: T + 950 }, state: { time: { start: T + 700 } },
+          }],
+        ],
+      });
+      // Separate DB from another session sharing synthetic message_id:ordinal ('vm1:5') without call_id
+      makeV2Db(otherFile, {
+        sessions: [['s_other', '/work/other', { id: 'GPT-5' }]],
+        parts: [
+          ['vm1', 5, 'tool', null, T + 5, T + 10, { type: 'tool', name: 'edit', time: { created: T + 5 } }, 's_other'],
+        ],
+      });
+
+      const expectedPair = [
+        { dedup_key: 'opencode:tc:c_upgraded', name: 'edit', session_id: 's2', ts: T + 5, device: 'local' },
+        { dedup_key: 'opencode:tc:vm1:3', name: 'bash', session_id: 's2', ts: T + 3, device: 'local' },
+        { dedup_key: 'opencode:tc:vm1:6', name: 'edit', session_id: 's2', ts: T + 5, device: 'local' },
+      ];
+      const expectedWithOther = [
+        { dedup_key: 'opencode:tc:c_upgraded', name: 'edit', session_id: 's2', ts: T + 5, device: 'local' },
+        { dedup_key: 'opencode:tc:vm1:3', name: 'bash', session_id: 's2', ts: T + 3, device: 'local' },
+        { dedup_key: 'opencode:tc:vm1:5', name: 'edit', session_id: 's_other', ts: T + 5, device: 'unknown' },
+        { dedup_key: 'opencode:tc:vm1:6', name: 'edit', session_id: 's2', ts: T + 5, device: 'local' },
+      ];
+      const queryTools = (s) => s.db.prepare(
+        "SELECT dedup_key, name, session_id, ts, device FROM tool_calls WHERE tool = 'opencode' ORDER BY dedup_key, session_id",
+      ).all().map(r => ({ ...r }));
+
+      const collectWithDevice = async (store, path, state, device) => {
+        const staged = store.stageWrites({ device });
+        const r = await collectOpencodeDb(staged.store, { tool: 'opencode', path, state, version: 4 });
+        store.db.exec('BEGIN');
+        try { r.inserted = staged.replay(); r.changed = staged.changed; store.db.exec('COMMIT'); }
+        catch (err) { store.db.exec('ROLLBACK'); throw err; }
+        return r;
+      };
+
+      // Test both scan orders from fresh empty Stores (Windows-safe filenames: no '>' in path!)
+      for (const [label, firstSnap, secondSnap] of [
+        ['old-to-new', { path: olderFile, device: 'local' }, { path: newerFile, device: 'unknown' }],
+        ['new-to-old', { path: newerFile, device: 'unknown' }, { path: olderFile, device: 'local' }],
+      ]) {
+        const storePath = join(root, `order-${label}.db`);
+        let store = new Store(storePath);
+        try {
+          const r1 = await collectWithDevice(store, firstSnap.path, undefined, firstSnap.device);
+          const r2 = await collectWithDevice(store, secondSnap.path, undefined, secondSnap.device);
+          // Immediately after 2nd scan: vm1:5 in s2 exists once under formal key c_upgraded, ID-less calls remain intact
+          assert.deepEqual(queryTools(store), expectedPair, `${label} after initial pair scan`);
+
+          // Incremental repeat scans with each file's independent cursor must leave rows & SQLite changes untouched
+          const inc1 = await collectWithDevice(store, firstSnap.path, r1.state, firstSnap.device);
+          const inc2 = await collectWithDevice(store, secondSnap.path, r2.state, secondSnap.device);
+          assert.equal(inc1.changed, false, `${label} incremental rescan 1 changed`);
+          assert.equal(inc2.changed, false, `${label} incremental rescan 2 changed`);
+          assert.deepEqual(queryTools(store), expectedPair, `${label} after incremental repeat scans`);
+
+          // Cross-DB another session sharing synthetic vm1:5 (device='unknown') is neither swallowed nor falsely tagged 'local' when olderFile ('local') rescans
+          const rOther = await collectWithDevice(store, otherFile, undefined, 'unknown');
+          assert.equal(rOther.changed, true, `${label} other session insert`);
+          assert.deepEqual(queryTools(store), expectedWithOther, `${label} after cross-DB other session scan`);
+
+          // Reopen Store from disk and force full rescans without cursor (including local olderFile after unknown otherFile)
+          store.close();
+          store = new Store(storePath);
+          const full2 = await collectWithDevice(store, secondSnap.path, undefined, secondSnap.device);
+          const full1 = await collectWithDevice(store, firstSnap.path, undefined, firstSnap.device);
+          const fullOther = await collectWithDevice(store, otherFile, undefined, 'unknown');
+          assert.equal(full2.changed, false, `${label} full rescan 2 after reopen changed`);
+          assert.equal(full1.changed, false, `${label} full rescan 1 after reopen changed`);
+          assert.equal(fullOther.changed, false, `${label} full rescan other after reopen changed`);
+          assert.deepEqual(queryTools(store), expectedWithOther, `${label} after reopen and forced full rescans`);
+        } finally {
+          store.close();
+        }
+      }
+
+      // End-to-end Scanner + EXTRA_ROOTS check: newer snapshot in extra-roots scanned BEFORE older local root
+      const savedSources = SOURCES.slice();
+      const savedExtra = EXTRA_ROOTS.opencode;
+      const e2eStore = new Store(join(root, 'scanner-extra-roots.db'));
+      const scanner = new Scanner(e2eStore);
+      try {
+        const ocSrc = savedSources.find(s => s.tool === 'opencode');
+        EXTRA_ROOTS.opencode = [newerFile];
+        SOURCES.splice(0, SOURCES.length, { ...ocSrc, roots: [newerFile] });
+        await scanner.scanAll({ quiet: true });
+        assert.equal(queryTools(e2eStore).find(r => r.session_id === 's2' && r.dedup_key === 'opencode:tc:c_upgraded')?.device, 'unknown');
+
+        SOURCES[0].roots = [newerFile, olderFile];
+        await scanner.scanAll({ quiet: true });
+        assert.deepEqual(queryTools(e2eStore), expectedPair);
+        await scanner.scanAll({ quiet: true });
+        assert.deepEqual(queryTools(e2eStore), expectedPair);
+      } finally {
+        SOURCES.splice(0, SOURCES.length, ...savedSources);
+        if (savedExtra === undefined) delete EXTRA_ROOTS.opencode;
+        else EXTRA_ROOTS.opencode = savedExtra;
+        scanner.stop();
+        e2eStore.close();
       }
     });
 

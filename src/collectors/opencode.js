@@ -164,10 +164,12 @@ export async function collectOpencodeDb(store, { tool, path, state, version }) {
           if (!p.name || typeof p.name !== 'string') continue;
           const ts = Number(p.started) || Number(p.time_created) || 0;
           if (!ts) continue;
-          store.insertToolCall({
-            ts, tool, name: p.name, session_id: p.session_id,
-            dedup_key: `${tool}:tc:${p.call_id || p.id}`,
-          });
+          const fallbackKey = `${tool}:tc:${p.id}`;
+          const dedupKey = p.call_id ? `${tool}:tc:${p.call_id}` : fallbackKey;
+          store.insertToolCall(
+            { ts, tool, name: p.name, session_id: p.session_id, dedup_key: dedupKey },
+            dedupKey !== fallbackKey ? fallbackKey : undefined,
+          );
         }
       } else {
         // v2 session_part 带 time_updated，按时间水位回看覆盖原地补写，并对占位键支持原地转正。
@@ -183,7 +185,7 @@ export async function collectOpencodeDb(store, { tool, path, state, version }) {
           const dedupKey = p.call_id ? `${tool}:tc:${p.call_id}` : fallbackKey;
           store.insertToolCall(
             { ts, tool, name: p.name, session_id: p.session_id, dedup_key: dedupKey },
-            p.call_id ? fallbackKey : undefined,
+            dedupKey !== fallbackKey ? fallbackKey : undefined,
           );
         }
       }
