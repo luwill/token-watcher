@@ -90,8 +90,9 @@ export function normalizeUsage(body) {
   };
 }
 
-export async function fetchClaudeUsage(token, { fetchImpl = netFetch } = {}) {
+export async function fetchClaudeUsage(token, { fetchImpl = netFetch, signal } = {}) {
   const res = await fetchImpl(USAGE_URL, {
+    signal,
     headers: {
       Authorization: `Bearer ${token}`,
       'anthropic-beta': 'oauth-2025-04-20',
@@ -114,13 +115,18 @@ export function claudeUsageView(store, { maxAgeMs = 30 * 60_000 } = {}) {
 }
 
 export class ClaudeUsagePoller {
-  constructor(store, { log = () => {}, intervalMs = 10 * 60_000, fetchImpl = undefined } = {}) {
+  constructor(store, {
+    log = () => {}, intervalMs = 10 * 60_000, fetchImpl, readToken = readClaudeOauthToken,
+  } = {}) {
     this.store = store;
     this.log = log;
     this.intervalMs = intervalMs;
     this.fetchImpl = fetchImpl;
+    this.readToken = readToken;
     this.onChange = null;
     this._timer = null;
+    this._firstTimer = null;
+    this._controller = new AbortController();
     this._lastError = null;
   }
 
@@ -128,28 +134,40 @@ export class ClaudeUsagePoller {
   status() { return this._lastError ? { error: this._lastError } : null; }
 
   async poll() {
-    if (isOffline()) return;
-    const token = await readClaudeOauthToken();
+    // 同一轮启用期间共享信号。即使很快重新开启，旧请求的结果也不能写回。
+    const { signal } = this._controller;
+    if (signal.aborted || isOffline()) return;
+    const token = await this.readToken();
+    if (signal.aborted || isOffline()) return;
     if (!token) { this._lastError = null; return; } // 未登录 Claude Code：不算错误，静默跳过
     try {
-      const data = await fetchClaudeUsage(token, this.fetchImpl ? { fetchImpl: this.fetchImpl } : {});
-      if (data) {
+      const data = await fetchClaudeUsage(token, { fetchImpl: this.fetchImpl, signal });
+      if (data && !signal.aborted) {
         this.store.saveQuota(QUOTA_KEY, Date.now(), data);
         this._lastError = null;
         if (this.onChange) this.onChange();
       }
     } catch (err) {
+      if (signal.aborted) return;
       this._lastError = err.message;
       this.log(`claude usage: ${err.message}`);
     }
   }
 
   start() {
-    if (isOffline()) return;
-    setTimeout(() => this.poll().catch(() => {}), 15_000).unref?.();
+    if (this._timer || isOffline()) return;
+    if (this._controller.signal.aborted) this._controller = new AbortController();
+    this._firstTimer = setTimeout(() => this.poll().catch(() => {}), 15_000);
+    this._firstTimer.unref?.();
     this._timer = setInterval(() => this.poll().catch(() => {}), this.intervalMs);
     this._timer.unref?.();
   }
 
-  stop() { if (this._timer) clearInterval(this._timer); }
+  stop() {
+    clearTimeout(this._firstTimer);
+    clearInterval(this._timer);
+    this._firstTimer = this._timer = null;
+    this._controller.abort();
+    this._lastError = null;
+  }
 }

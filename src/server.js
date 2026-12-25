@@ -9,6 +9,7 @@ import { WEB_DIR, ECHARTS_PATH, DB_PATH, isOffline } from './config.js';
 import { learnWorkbuddyRates } from './rates.js';
 import { buildSummary } from './summary.js';
 import { ClaudeUsagePoller } from './claudeUsage.js';
+import { loadQuotaPolling, saveQuotaPolling, validateQuotaPolling } from './quotaPolling.js';
 import { ZcodeQuotaPoller } from './zcodeQuota.js';
 import { CursorUsagePoller } from './cursorUsage.js';
 import { ensurePrices, setOnChange as onPricesLoaded } from './litellm.js';
@@ -144,6 +145,7 @@ function scheduleBackup(store, log = () => {}) {
 
 export function startServer({ store, scanner, balancePoller, claudePoller, cursorPoller, zcodePoller, port, log = () => {} }) {
   const clients = new Set();
+  let quotaPolling;
   const notify = () => { for (const res of clients) res.write(`data: {"type":"update"}\n\n`); };
   // 后台任务（轮询器、监听、定时器）只在 listen 成功后启动：端口被占时调用方会换端口重试，
   // 提前启动的话每次失败都多留一份——重复打官方接口、榜单同一小时重复上报撞 429
@@ -161,7 +163,13 @@ export function startServer({ store, scanner, balancePoller, claudePoller, curso
     claudePoller ??= new ClaudeUsagePoller(store, { log });
     cursorPoller ??= new CursorUsagePoller(store, { log });
     zcodePoller ??= new ZcodeQuotaPoller(store, { log });
-    for (const poller of [claudePoller, cursorPoller, zcodePoller]) {
+    // 先读本机开关，再决定是否启动首次查询。GET 返回实际生效的配置。
+    quotaPolling = loadQuotaPolling();
+    claudePoller.onChange = notify;
+    if (quotaPolling.config['claude-code']) claudePoller.start();
+    else claudePoller.stop?.();
+    server.once('close', () => claudePoller.stop?.());
+    for (const poller of [cursorPoller, zcodePoller]) {
       poller.onChange = notify;
       poller.start();
     }
@@ -191,12 +199,15 @@ export function startServer({ store, scanner, balancePoller, claudePoller, curso
       || p.startsWith('/api/session/');
     if (usageRoute && device === null) return json(res, 400, { error: 'invalid device' });
 
-    if (p === '/api/alerts/config') {
+    if (p === '/api/quota-polling' || p === '/api/alerts/config') {
       if (!['GET', 'PUT'].includes(req.method)) {
         res.setHeader('allow', 'GET, PUT');
         return json(res, 405, { error: 'method not allowed' });
       }
-      if (req.method === 'GET') return json(res, 200, { ...await loadAlertsConfig(), defaults: defaultAlertsConfig() });
+      if (req.method === 'GET') {
+        if (p === '/api/quota-polling') return json(res, 200, quotaPolling);
+        return json(res, 200, { ...await loadAlertsConfig(), defaults: defaultAlertsConfig() });
+      }
       if (req.headers.origin !== undefined) {
         let origin;
         try { origin = new URL(req.headers.origin); } catch { /* 非 URL 来源拒绝 */ }
@@ -223,6 +234,19 @@ export function startServer({ store, scanner, balancePoller, claudePoller, curso
       let config;
       try { config = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
       catch { return json(res, 400, { error: 'JSON 格式错误', details: ['请求体必须是有效 JSON'] }); }
+      if (p === '/api/quota-polling') {
+        const details = validateQuotaPolling(config);
+        if (details.length) return json(res, 400, { error: '额度查询配置校验失败', details });
+        // 保存失败保留原状态。同一事件循环中完成写入和切换，避免并发保存乱序。
+        saveQuotaPolling(config);
+        if (config['claude-code'] !== quotaPolling.config['claude-code']) {
+          if (config['claude-code']) claudePoller.start();
+          else claudePoller.stop?.();
+        }
+        quotaPolling = { config, config_error: null };
+        notify();
+        return json(res, 200, quotaPolling);
+      }
       const details = validateAlertsConfig(config);
       if (details.length) return json(res, 400, { error: '告警配置校验失败', details });
       await saveAlertsConfig(config);
@@ -236,6 +260,8 @@ export function startServer({ store, scanner, balancePoller, claudePoller, curso
           balanceStatus: balancePoller?.status?.() ?? [],
           device,
         });
+        // 关闭时不再展示缓存的官方快照，保留本地日志推算的 5 小时窗口。
+        if (!quotaPolling.config['claude-code']) summary.quota.claude_usage = null;
         // 账号轮询和日志解析独立。错误详情可能含响应内容或配置，不转发到面板。
         for (const [tool, poller] of [['claude-code', claudePoller], ['cursor', cursorPoller], ['zcode', zcodePoller]]) {
           const h = summary.health.find(row => row.tool === tool);

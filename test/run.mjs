@@ -2171,6 +2171,7 @@ await (await import('./claude-cowork.mjs')).testClaudeCowork(ok);
 await (await import('./argon-pricing.mjs')).testArgonPricing(ok);
 await (await import('./official-pricing.mjs')).testOfficialPricing(ok);
 await (await import('./maintenance-loop.mjs')).testMaintenanceLoop(ok);
+await (await import('./quota-polling.mjs')).testQuotaPolling(ok, PROC_HOME);
 await (await import('./opencode-memory.mjs')).testOpencodeMemory(ok);
 await (await import('./source-columns.mjs')).testSourceColumns(ok, PROC_HOME);
 await (await import('./sqlite-cursors.mjs')).testSqliteCursors(ok, PROC_HOME);
