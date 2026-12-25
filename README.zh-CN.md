@@ -243,7 +243,7 @@ token-watcher extra-roots remove claude-code ~/mirror/home-pc/claude/projects
 - API 密钥仅在服务进程内使用（调厂商余额接口），不入库、不进前端
 - 统计库只存聚合事件（时间/工具/模型/token 数/项目名），不存对话内容
 
-**出站请求清单**（只有这四类，都不携带你的用量数据）：
+**出站请求清单**（以下请求都不携带你的用量数据）：
 
 | 用途 | 端点 | 频率 |
 |---|---|---|
@@ -254,7 +254,15 @@ token-watcher extra-roots remove claude-code ~/mirror/home-pc/claude/projects
 | Cursor 用量账单 | `cursor.com/api/dashboard/export-usage-events-csv`（带本地凭证拼的会话 cookie） | 30 分钟，未装/未登录自动跳过 |
 | GLM Coding Plan 积分配额 | `bigmodel.cn / api.z.ai` 的 `/api/monitor/usage/quota/limit`（带 ZCode 自己的本地 API key） | 10 分钟，未装/未订阅自动跳过；MCP 调用配额只读本地日志不出网 |
 
-要完全断网运行，设 `TOKENMETER_OFFLINE=1`：三类请求全部跳过，改用本地缓存与
+如果已经用其他工具查看 Claude 额度，可在面板的 **额度查询** 中关闭 **Claude 官方额度查询**。
+默认开启，保存后立即生效，重启后保留，作用于运行 Token Watcher 的这台机器。关闭后，
+轮询器会跳过 Claude 凭据读取和官方额度请求。面板仍能根据本地日志推算 5 小时窗口，
+其他工具的用量统计、余额查询、模型牌价和汇率更新不受影响。
+
+如果希望首次启动前就关闭，在 `~/.tokenmeter/quota-polling.json` 中写入 `{"claude-code": false}`。
+配置无法读取或格式有误时，Claude 轮询保持关闭，修复文件或在面板重新保存即可。
+
+要完全断网运行，设 `TOKENMETER_OFFLINE=1`，跳过全部出站请求，改用本地缓存与
 `~/.tokenmeter/pricing.json`（可设 `usd_to_cny` + `usd_to_cny_manual: true` 固定汇率）。
 回归测试即以此模式运行，不依赖公网。
 

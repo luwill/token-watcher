@@ -55,6 +55,12 @@
 
 <main>
   <section id="alerts-banner" aria-live="polite" hidden></section>
+  <details id="quota-settings" class="panel alerts-settings">
+    <summary>额度查询</summary>
+    <p class="dim">关闭后，本机将停止读取 Claude 凭据和查询官方额度。面板仍会根据本地日志估算 5 小时用量，其他工具不受影响。</p>
+    <label><input id="claude-quota-enabled" type="checkbox" disabled> Claude 官方额度查询</label>
+    <p id="quota-settings-message" role="status"></p>
+  </details>
   <details id="alerts-settings" class="panel alerts-settings">
     <summary>告警设置</summary>
     <p class="dim">余额低于阈值触发，其余指标达到阈值触发；留空表示不设置该级别。今日 Tokens 按全部设备统计，与菜单栏一致。</p>
