@@ -1487,9 +1487,9 @@ console.log('\n[8] 余额对账的归属');
 {
   const { Store } = await import(pathToFileURL(join(ROOT, 'src/store.js')).href);
   const { computeRecon } = await import(pathToFileURL(join(ROOT, 'src/pricing.js')).href);
-  const st = new Store(dbFile);
+  // 共享夹具中的真实牌价事件会随运行时间进入对账窗口。
+  const st = new Store(':memory:');
   const now = Date.now();
-  st.db.exec(`DELETE FROM balance_history WHERE provider='deepseek'`);
   st.db.prepare('INSERT INTO balance_history VALUES (?,?,?)').run(now - 3_600_000, 'deepseek', 100);
   st.db.prepare('INSERT INTO balance_history VALUES (?,?,?)').run(now - 60_000, 'deepseek', 90);
   st.db.prepare(`INSERT OR REPLACE INTO quota (tool, ts, data) VALUES ('balance:deepseek', ?, ?)`)
