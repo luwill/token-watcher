@@ -43,8 +43,15 @@ export function computeHealth(db, scannerStats, now = Date.now()) {
       'SELECT COUNT(*) n, MAX(ts) last_ts FROM credit_usage WHERE tool = ?').get(tool);
     const dataRows = ev.n + cr.n;
     const lastTs = Math.max(ev.last_ts ?? 0, cr.last_ts ?? 0) || null;
-    const f = db.prepare(
-      'SELECT COUNT(*) n, MAX(mtime_ms) max_mtime FROM files WHERE tool = ?').get(tool);
+    // T3 shares one SQLite file across drivers. Its mtime can change while Cursor is idle.
+    // Preserve the physical mtime for diagnostics and use Cursor activity only for stale.
+    const shared = tool === 'cursor' && SOURCES.find(s => s.tool === tool)?.t3Root;
+    const f = shared ? db.prepare(`SELECT COUNT(*) n, MAX(mtime_ms) max_mtime,
+      MAX(CASE WHEN path = ? THEN
+        CASE WHEN json_valid(state_json) THEN json_extract(state_json, '$.lastCursorTurnMs') END
+        ELSE mtime_ms END) activity FROM files WHERE tool = ?`).get(shared, tool)
+      : db.prepare('SELECT COUNT(*) n, MAX(mtime_ms) max_mtime FROM files WHERE tool = ?').get(tool);
+    const activity = shared ? f.activity : f.max_mtime;
     const st = scannerStats[tool] || {};
     let status = 'ok';
     // 错误优先于"无数据"：上游改格式后首轮就解析失败的源正是"有文件、零事件"，
@@ -53,9 +60,9 @@ export function computeHealth(db, scannerStats, now = Date.now()) {
     else if (st.read_errors > 0) status = 'unavailable';
     else if (st.roots_missing > 0 && !st.roots_found) status = 'missing';
     else if (!dataRows) status = 'empty';
-    else if (f.max_mtime && lastTs &&
-             f.max_mtime > now - 30 * 60_000 &&
-             f.max_mtime - lastTs > 30 * 60_000) status = 'stale';
+    else if (activity && lastTs &&
+             activity > now - 30 * 60_000 &&
+             activity - lastTs > 30 * 60_000) status = 'stale';
     // ccmr：网关用量日志补记了多少 transcript 没落盘、厂商照样计费的请求（健康条悬浮可见）
     const gateway = tool === 'ccmr' ? { n: ev.gateway_n || 0, t: ev.gateway_tokens || 0 } : null;
     return {

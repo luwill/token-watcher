@@ -4,7 +4,7 @@ import { normalizeModel } from '../models.js';
 // Read only usage and identifiers. Other drivers already have native collectors.
 export function collectT3Cursor(store, { path, state }) {
   return readSqlite(path, state, db => {
-    let inserted = 0;
+    let inserted = 0, lastCursorTurnMs = 0;
     const turns = db.prepare(`
       SELECT t.started_at, t.completed_at, t.provider_turn_id,
         t.payload_json ->> '$.nativeTurnRef.nativeId' AS native_id,
@@ -19,6 +19,8 @@ export function collectT3Cursor(store, { path, state }) {
       if (u?.usageStatus !== 'complete' || u.models?.length > 1) continue;
       const model = normalizeModel(u.models?.[0] || row.model);
       const start = Date.parse(row.started_at), ts = Date.parse(row.completed_at);
+      // Mark relevant activity before validating token fields so format drift remains visible.
+      if (Number.isFinite(ts)) lastCursorTurnMs = Math.max(lastCursorTurnMs, ts);
       const { inputTokens: input, cachedInputTokens: cached = 0, outputTokens: output,
         reasoningTokens: reasoning = 0, cacheCreationTokens: write = 0 } = u;
       if (!model || !(ts >= start) || ![input, cached, output, reasoning, write, input + output]
@@ -30,6 +32,6 @@ export function collectT3Cursor(store, { path, state }) {
         output_tokens: output, reasoning_tokens: reasoning, total_tokens: input + output,
       }, start);
     }
-    return { inserted, state: {} };
+    return { inserted, state: { lastCursorTurnMs } };
   });
 }

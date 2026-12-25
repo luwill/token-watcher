@@ -101,11 +101,16 @@ export async function collectOpencodeDb(store, { tool, path, state, version }) {
   return readSqlite(path, state, db => {
     const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(r => r.name));
     const countPresent = (s) => [s.session, s.message, s.part].filter(t => tables.has(t)).length;
+    // Some dual-write builds keep tools in v1 part and inline v2 content.
+    // Read both sets of messages by id, without advancing a missing part cursor.
+    const dual = countPresent(SCHEMAS[0]) === 3 && tables.has('session_v2') &&
+      tables.has('session_message') && !tables.has('session_part');
     for (const s of SCHEMAS) {
       const n = countPresent(s);
+      if (dual && s.part === 'session_part') continue;
       if (n > 0 && n < 3) throw new Error(`incomplete OpenCode schema (${s.session})`);
     }
-    const active = SCHEMAS.filter(s => countPresent(s) === 3);
+    const active = dual ? SCHEMAS : SCHEMAS.filter(s => countPresent(s) === 3);
     if (!active.length) throw new Error('missing OpenCode session/message/part tables');
 
     let inserted = 0;
@@ -156,6 +161,7 @@ export async function collectOpencodeDb(store, { tool, path, state, version }) {
         });
       }
 
+      if (!tables.has(schema.part)) continue;
       if (schema.partMode === 'rowid') {
         // v1 part 无 time_updated，沿用 rowid 边界核对以识别删尾复用。
         const partWindow = rowidWindow(db, st, schema.partKey, schema.part, schema.partColumns);

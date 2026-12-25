@@ -453,6 +453,25 @@ export async function testOpencodeMemory(ok) {
       }
     });
 
+    await check('dual OpenCode with inline v2 content uses v1 parts and counts mirrored messages once', async () => {
+      const file = join(root, 'dual-inline.db');
+      makeV2Db(file, { alsoV1: true, messages: ['shared', 'new'].map(id =>
+        [id, 'assistant', T, T, { tokens, content: [] }]) });
+      const db = new DatabaseSync(file);
+      db.exec('DROP TABLE session_part');
+      db.prepare('INSERT INTO message VALUES (?, ?, ?, ?, ?)').run('shared', 's1', T, T,
+        JSON.stringify({ role: 'assistant', tokens }));
+      db.prepare('INSERT INTO part VALUES (?, ?, ?, ?)').run('p', 's1', T, JSON.stringify({ type: 'tool', tool: 'read' }));
+      db.close();
+      const store = new Store(join(root, 'dual-inline-store.db'));
+      try {
+        const first = await collect(store, file);
+        assert.equal(first.inserted, 2);
+        assert.equal((await collect(store, file, first.state)).inserted, 0);
+        assert.equal(store.db.prepare('SELECT COUNT(*) n FROM tool_calls').get().n, 1);
+      } finally { store.close(); }
+    });
+
     await check('incomplete OpenCode schema (missing part/session_part or half-migrated tables) throws parse error', async () => {
       for (const [name, ddl] of [
         ['v1-no-part', 'CREATE TABLE session (id TEXT); CREATE TABLE message (id TEXT);'],
