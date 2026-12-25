@@ -39,6 +39,9 @@ export async function testAntigravityUsage(ok) {
   };
   try {
     const raw = { input_tokens: 1000, cache_read_tokens: 5000, output_tokens: 200, thinking_tokens: 150 };
+    write(path('acp'), [row(1, { ...raw, model: 'gemini-4-carbon-high' })]);
+    await collect(path('acp'), { model: 'gemini-carbon', pending: [], seen: [], ctx: 0 });
+    ok('ACP 响应的完整型号优先于缩写', event('acp', 1).model === 'gemini-4-carbon');
     write(path('exact'), [row(1, { content: 'x'.repeat(100000), thinking: 'y'.repeat(100000), ...raw })]);
     const first = await collect(path('exact'));
     const e = event('exact', 1);

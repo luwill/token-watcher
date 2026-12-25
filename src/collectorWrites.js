@@ -5,6 +5,7 @@
  */
 export const COLLECTOR_WRITES = {
   insertEvent:            { countEvent: true, tagTable: 'events' },
+  upsertT3Cursor:         { countEvent: true },
   upsertClaudeEvent:      { countEvent: true, tagTable: 'events' },
   upsertAntigravityEvent: { countEvent: true, tagTable: 'events' },
   upsertHermesEvent:      { countEvent: true, tagTable: 'events' }, // 兼顾旧版无日期后缀的聚合行

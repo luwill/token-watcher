@@ -145,6 +145,7 @@ export const SOURCES = [
   {
     tool: 'antigravity',
     label: 'Antigravity',
+    t3Root: join(HOME, '.t3/userdata/providers/antigravity'),
     // IDE / cli /（历史）ide 三个 variant 的 brain 目录都可能有会话；只收 transcript*.jsonl
     roots: [join(HOME, '.gemini', 'antigravity', 'brain'),
             join(HOME, '.gemini', 'antigravity-cli', 'brain'),
@@ -207,6 +208,7 @@ export const SOURCES = [
   {
     tool: 'cursor',
     label: 'Cursor',
+    t3Root: join(HOME, '.t3/userdata/statev2.sqlite'),
     // 账号级 CSV 轮询（src/cursorUsage.js），非本地文件源——占位让健康表/前端登记它
     roots: [],
     kind: 'poller',

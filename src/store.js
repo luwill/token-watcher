@@ -135,6 +135,22 @@ export class Store {
     return local;
   }
 
+  // Cursor CSV lacks turn ids. Only retire a local aggregate when billing rows
+  // match its model, time window and all four token buckets. Recheck on replay.
+  upsertT3Cursor(e, start) {
+    this._cursorBilled ??= this.db.prepare(`SELECT SUM(input_tokens) input_tokens,
+      SUM(cached_input) cached_input, SUM(cache_write) cache_write, SUM(output_tokens) output_tokens
+      FROM events WHERE tool = 'cursor' AND model = ? AND ts BETWEEN ? AND ?
+      AND dedup_key GLOB 'cursor:*'`);
+    const billed = this._cursorBilled.get(e.model, Math.floor(start / 1000) * 1000, e.ts);
+    if (['input_tokens', 'cached_input', 'cache_write', 'output_tokens'].every(k => billed[k] === e[k])) {
+      this.db.prepare("DELETE FROM events WHERE tool = 'cursor' AND dedup_key = ? AND dedup_key GLOB 't3:cursor:*'")
+        .run(e.dedup_key);
+      return 0;
+    }
+    return this.insertEvent(e);
+  }
+
   insertEvent(e, codexV6 = null) {
     const dedupKey = e.tool === 'codex' ? canonicalCodexKey(e.dedup_key) : e.dedup_key;
     const r = this._insertEvent.run(

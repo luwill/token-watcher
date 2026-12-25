@@ -16,7 +16,8 @@ export function sourceDevice(path, { dataDir = DATA_DIR, sources = SOURCES, extr
     if (inside(file, resolve(dataDir, 'remote', folder))) return device;
   }
   if (Object.values(extraRoots).flat().some(root => inside(file, resolve(root)))) return 'unknown';
-  return sources.some(s => (s.usageLog && inside(file, resolve(s.usageLog))) ||
+  return sources.some(s => (s.t3Root && inside(file, resolve(s.t3Root))) ||
+    (s.usageLog && inside(file, resolve(s.usageLog))) ||
     (s.roots || []).some(root => inside(file, resolve(root)))) ? 'local' : 'unknown';
 }
 

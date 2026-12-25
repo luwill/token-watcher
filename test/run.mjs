@@ -2166,6 +2166,7 @@ await (await import('./codex-key-archive.mjs')).testCodexKeyArchive(ok);
 await (await import('./session-drilldown.mjs')).testSessionDrilldown(ok);
 await (await import('./ccmr-gateway.mjs')).testCcmrGateway(ok);
 await (await import('./antigravity-usage.mjs')).testAntigravityUsage(ok);
+await (await import('./t3-cursor.mjs')).testT3Cursor(ok);
 await (await import('./doubao-leveldb.mjs')).testDoubaoLeveldb(ok);
 await (await import('./claude-cowork.mjs')).testClaudeCowork(ok);
 await (await import('./argon-pricing.mjs')).testArgonPricing(ok);

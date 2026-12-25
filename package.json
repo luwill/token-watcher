@@ -1,6 +1,6 @@
 {
   "name": "token-watcher",
-  "version": "1.10.0",
+  "version": "1.10.1",
   "description": "Local real-time token usage & quota dashboard for AI coding agents (Claude Code, ccmr, Codex, ZCode, dsh, WorkBuddy, Grok Build, Pi, OpenCode, Antigravity, Kimi Code, Qoder, Doubao, Doubao Work, Cursor, Hermes Agent)",
   "keywords": [
     "token",
@@ -76,6 +76,7 @@
     "docs/RELEASE-1.9.7.md",
     "docs/RELEASE-1.9.8.md",
     "docs/RELEASE-1.10.0.md",
+    "docs/RELEASE-1.10.1.md",
     "scripts/windows-usage-export.mjs",
     "scripts/windows-usage-sync.mjs",
     "scripts/setup-windows-sync.ps1",

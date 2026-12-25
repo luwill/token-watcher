@@ -265,7 +265,8 @@ export async function collectAntigravityFile(store, { tool, path, fileId, offset
     const event = {
       ts,
       tool,
-      model: st.model ? normalizeModel(st.model) : null,
+      // ACP metadata may say "gemini-carbon" even when the response carries the full id.
+      model: /^gemini-4-/i.test(r.model) ? normalizeAntigravityModel(r.model) : normalizeModel(st.model),
       session_id: sid,
       project: null,
       input_tokens: input,

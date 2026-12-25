@@ -9,6 +9,9 @@ export async function testDevices(ok) {
   const { startServer, buildSummary } = await import('../src/server.js');
   const { migrateDevices } = await import('../src/deviceTracking.js');
   const { HOME, DATA_DIR } = await import('../src/config.js');
+  const { sourceDevice } = await import('../src/devices.js');
+  ok('T3 ACP 和 Cursor 归属本机', ['providers/antigravity/profile/antigravity-acp/brain/log', 'statev2.sqlite']
+    .every(p => sourceDevice(join(HOME, '.t3/userdata', p)) === 'local'));
   const dir = mkdtempSync(join(tmpdir(), 'tw-devices-'));
   const db = new DatabaseSync(join(dir, 'legacy.db'));
   db.exec(`CREATE TABLE events(id INTEGER PRIMARY KEY, ts INTEGER, tool TEXT, session_id TEXT, dedup_key TEXT, total_tokens INTEGER);

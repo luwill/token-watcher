@@ -1,6 +1,7 @@
 import { readdir, stat } from 'node:fs/promises';
 import path, { basename, dirname, join } from 'node:path';
 import { SOURCES } from './config.js';
+import { collectT3Cursor } from './collectors/t3Cursor.js';
 import { collectClaudeFile } from './collectors/claude.js';
 import { collectCcmrUsageFile } from './collectors/ccmrUsage.js';
 import { collectCodexFile } from './collectors/codex.js';
@@ -18,6 +19,7 @@ import { collectHermesDb } from './collectors/hermes.js';
 
 // 文件版本统一由调度器写入，解析器只需提供自己跨扫描需要的状态。
 const collectors = {
+  t3Cursor: collectT3Cursor,
   claude: collectClaudeFile, ccmrUsage: collectCcmrUsageFile, codex: collectCodexFile,
   zcode: collectZcodeDb, dsh: collectDshFile, workbuddy: collectWorkbuddyFile,
   grok: collectGrokFile, pi: collectPiFile, opencode: collectOpencodeDb,
@@ -45,6 +47,19 @@ const isSyncConflict = (name) => name.includes('.sync-conflict-') || / \(\d+\)\.
 export function* scanSources() {
   for (const source of SOURCES) {
     yield source;
+    // T3's isolated ACP profiles share native session/step keys with Antigravity.
+    if (source.collector === 'antigravity' && source.t3Root) {
+      const root = source.t3Root;
+      yield { ...source, roots: [root], version: source.version + 1, descend(p) {
+        const parts = path.relative(root, p).split(path.sep);
+        const expected = [null, 'antigravity-acp', 'brain', null, '.system_generated', 'logs'];
+        return parts.length <= expected.length && parts.every((s, i) => !expected[i] || s === expected[i]);
+      }, match: (name, p) => basename(dirname(p)) === 'logs' && source.match(name, p) };
+    }
+    if (source.tool === 'cursor' && source.t3Root) {
+      yield { ...source, kind: 'sqlite', collector: 't3Cursor', watchRecursive: false,
+        roots: [source.t3Root] };
+    }
     // 网关用量日志排在 transcript 之后：同一轮里先入库落盘的响应，补记时才看得到它们
     if (source.usageLog) {
       yield { ...source, journal: true, roots: [source.usageLog], collector: 'ccmrUsage', version: 2, usageLog: undefined };
