@@ -4,6 +4,15 @@ import { open, stat as pathStat } from 'node:fs/promises';
 const WINDOW = 2048;
 const identity = s => `${s.dev}:${s.ino}`;
 
+// NTFS 文件编号可能超过 Number 的安全范围。只把大小和时间转回游标/SQLite 的单位，
+// 保留 dev 和 ino 的全部位数，避免相邻编号被认成同一个文件。
+export async function preciseStat(path, read = pathStat) {
+  const s = await read(path, { bigint: true });
+  const ms = ns => Number(ns / 1000000n) + Number(ns % 1000000n) / 1e6;
+  return { dev: s.dev, ino: s.ino, isFile: () => s.isFile(),
+    size: Number(s.size), mtimeMs: ms(s.mtimeNs), ctimeMs: ms(s.ctimeNs) };
+}
+
 // 仅校验已消费区。半行和等待结算的尾部可以变化，不能影响上一个完整断点。
 // 单次最多读 4 KiB，持久化摘要和文件身份，不复制消息内容。
 async function fingerprint(path, offset, stat) {
@@ -23,7 +32,7 @@ async function fingerprint(path, offset, stat) {
     }
     // 枚举与校验都按路径取元数据。不同平台的句柄 stat 与路径 stat 可能给出不同的设备号。
     // 放在读取之后检查，摘要计算期间同路径被替换也要放弃本轮写入。
-    const current = await pathStat(path);
+    const current = typeof stat.ino === 'bigint' ? await preciseStat(path) : await pathStat(path);
     if (identity(current) !== identity(stat) || current.size < offset ||
         (current.size <= stat.size && current.ctimeMs !== stat.ctimeMs)) {
       throw new Error('JSONL file replaced during scan');
