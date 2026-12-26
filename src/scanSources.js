@@ -1,6 +1,7 @@
-import { readdir, stat } from 'node:fs/promises';
+import { lstat, readdir, stat } from 'node:fs/promises';
 import path, { basename, dirname, join } from 'node:path';
 import { SOURCES } from './config.js';
+import { scanCursor } from './scanCursor.js';
 import { collectT3Cursor } from './collectors/t3Cursor.js';
 import { collectClaudeFile } from './collectors/claude.js';
 import { collectCcmrUsageFile } from './collectors/ccmrUsage.js';
@@ -42,6 +43,7 @@ export async function collectSource(collector, store, args) {
  * 整份双计；按消息 id 去重的源虽天然免疫，也没必要扫两遍——枚举阶段统一跳过。
  */
 const isSyncConflict = (name) => name.includes('.sync-conflict-') || / \(\d+\)\.(?:[^.]+|jsonl\.zstd?)$/i.test(name);
+const jsonl = name => name.endsWith('.jsonl');
 
 // Keep one dashboard source per tool. Only the scanner splits the two stores.
 export function* scanSources() {
@@ -80,7 +82,7 @@ async function* walkByExt(root, match, descend, unreadable) {
 
 /** 同一次 stat 用于根的类型检查、枚举和单文件源的游标比较。 */
 export async function* enumerate(source, roots, unreadable) {
-  let match = source.match || (n => n.endsWith('.jsonl'));
+  let match = source.match || jsonl;
   if (source.kind === 'zst') match = n => n.endsWith('.zst') || n.endsWith('.zstd');
   if (source.kind === 'leveldb') {
     // 仅限 IndexedDB 里的表、WAL 和外置值，跳过同一 root 下其它 LevelDB。
@@ -95,6 +97,47 @@ export async function* enumerate(source, roots, unreadable) {
       yield [p, source.kind === 'zst' ? basename(dirname(p)) : null];
     }
   }
+}
+
+// 监听只提供线索。仅已由正常枚举确认、且仍属于唯一目录源的普通 JSONL 走快路径。
+// 返回 null 表示整批按常规枚举处理，不能拿一份不完整的清单清理游标。
+export async function changedFiles(sources, store, changes) {
+  const batches = new Map();
+  for (const file of changes) {
+    if (!path.isAbsolute(file) || path.normalize(file) !== file) return null;
+    let src, root;
+    for (const source of sources) {
+      for (const dir of source.roots) {
+        if (!isUnderRoot(file, dir)) continue;
+        if (src || dir === file) return null;
+        src = source;
+        root = dir;
+      }
+    }
+    // 网关结算、Antigravity 晚到元数据和快照仍由全扫核对。
+    if (src?.kind !== 'jsonl' || src.journal || src.usageLog || src.localOnly || src.collector === 'antigravity') return null;
+    const name = basename(file);
+    if (!jsonl(name) || isSyncConflict(name) || (src.match && !src.match(name, file))) return null;
+    const row = store.getFile(file);
+    if (row?.tool !== src.tool) return null;
+    // 与 walkByExt 一样不进入软链目录。文件建档后中间任意一层也可能已被替换。
+    try {
+      let dir = root;
+      if (!(await lstat(dir)).isDirectory()) return null;
+      for (const part of path.relative(root, file).split(path.sep).slice(0, -1)) {
+        dir = join(dir, part);
+        if (!(await lstat(dir)).isDirectory() || (src.descend && !src.descend(dir))) return null;
+      }
+      const info = await lstat(file);
+      if (!info.isFile() || !Number.isSafeInteger(info.ino) || info.ino <= 0 || info.size <= row.size) return null;
+      // 复用游标的文件身份和断点摘要校验，只有可从非零断点续读才算追加。
+      const cursor = await scanCursor(src, row, file, info);
+      if (!cursor?.offset) return null;
+      if (!batches.has(src)) batches.set(src, []);
+      batches.get(src).push([file, null, info, cursor]);
+    } catch { return null; } // 删除、移动或权限变化由常规扫描诊断。
+  }
+  return batches;
 }
 
 /**
