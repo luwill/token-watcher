@@ -42,6 +42,14 @@ const REPLAY_GAP_MS = 500;
  * 触发行可能很大（工具输出），只在行首里认类型和时间，不整行 JSON.parse。
  */
 const REQUEST_TRIGGER_HEAD = 400;
+const COMPACTED = '"type":"compacted"';
+const JSON_MARKERS = ['"token_count"', '"token_usage_record"', '"thread_settings_applied"',
+  '"session_meta"', '"turn_context"', '"function_call"'];
+const LINE_HINT = { headChars: REQUEST_TRIGGER_HEAD, markers: [COMPACTED, ...JSON_MARKERS] };
+function needsJson(line) {
+  for (const marker of JSON_MARKERS) if (line.includes(marker)) return true;
+  return false;
+}
 const REQUEST_TRIGGER = /"type":"(?:task_started|user_message|function_call_output|custom_tool_call_output)"/;
 const LINE_TS = /^\{"timestamp":"([^"]+)"/;
 
@@ -114,17 +122,12 @@ export async function collectCodexFile(store, { path, fileId, offset, state, ver
     const previous = st.record;
     // 刚记下的用量记录是不是压缩调用，只看紧跟的这一行
     if (st.record && !st.record.compacted) {
-      if (line.includes('"type":"compacted"')) { st.record.compacted = true; return; }
+      if (line.includes(COMPACTED)) { st.record.compacted = true; return; }
       st.record = null;
     }
     const triggeredAt = requestTriggerTs(line);
     if (Number.isFinite(triggeredAt)) { st.reqStart = triggeredAt; return; }
-    if (!line.includes('"token_count"') &&
-        !line.includes('"token_usage_record"') &&
-        !line.includes('"thread_settings_applied"') &&
-        !line.includes('"session_meta"') &&
-        !line.includes('"turn_context"') &&
-        !line.includes('"function_call"')) return;
+    if (!needsJson(line)) return;
     let rec;
     try { rec = JSON.parse(line); } catch { return; }
     const payload = rec?.payload;
@@ -214,7 +217,7 @@ export async function collectCodexFile(store, { path, fileId, offset, state, ver
     for await (const line of decompressZstdLines(path)) processLine(line);
     newOffset = 0;
   } else {
-    ({ newOffset } = await readLinesFrom(path, offset, processLine));
+    ({ newOffset } = await readLinesFrom(path, offset, processLine, LINE_HINT));
   }
 
   return { newOffset, inserted, state: st };
