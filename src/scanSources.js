@@ -1,7 +1,7 @@
 import { lstat, readdir, stat } from 'node:fs/promises';
 import path, { basename, dirname, join } from 'node:path';
 import { SOURCES } from './config.js';
-import { scanCursor } from './scanCursor.js';
+import { preciseStat, scanCursor } from './scanCursor.js';
 import { collectT3Cursor } from './collectors/t3Cursor.js';
 import { collectClaudeFile } from './collectors/claude.js';
 import { collectCcmrUsageFile } from './collectors/ccmrUsage.js';
@@ -128,8 +128,9 @@ export async function changedFiles(sources, store, changes) {
         dir = join(dir, part);
         if (!(await lstat(dir)).isDirectory() || (src.descend && !src.descend(dir))) return null;
       }
-      const info = await lstat(file);
-      if (!info.isFile() || !Number.isSafeInteger(info.ino) || info.ino <= 0 || info.size <= row.size) return null;
+      const info = process.platform === 'win32' ? await preciseStat(file, lstat) : await lstat(file);
+      if (!info.isFile() || info.ino <= 0 || info.size <= row.size) return null;
+      if (typeof info.ino !== 'bigint' && !Number.isSafeInteger(info.ino)) return null;
       // 复用游标的文件身份和断点摘要校验，只有可从非零断点续读才算追加。
       const cursor = await scanCursor(src, row, file, info);
       if (!cursor?.offset) return null;

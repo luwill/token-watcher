@@ -2,7 +2,7 @@ import { stat } from 'node:fs/promises';
 import { watch as watchCb, existsSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { EventEmitter } from 'node:events';
-import { scanCursor, saveCursorAnchor } from './scanCursor.js';
+import { preciseStat, scanCursor, saveCursorAnchor } from './scanCursor.js';
 import { sourceDevice } from './devices.js';
 import { changedFiles, collectSource, scanSources, enumerate, liveRootsOf, isUnderRoot } from './scanSources.js';
 
@@ -81,11 +81,12 @@ export class Scanner extends EventEmitter {
       if (src.localOnly && !liveRoots?.size) continue;
       const store = src.localOnly ? this.store.openLocalUsage() : this.store;
       const seen = new Set();
+      const fileStat = process.platform === 'win32' && src.kind === 'jsonl' ? preciseStat : stat;
       const entries = targets ? targets.get(src) : enumerate(src, liveRoots, unreadable);
       for await (const [path, sessionKey, info, checkedCursor] of entries) {
         // 枚举与 stat 之间文件可能已被删除（Claude 会话清理 / Codex 归档搬移是常态）：
         // stat 抛 ENOENT 会让整轮扫描 reject，在防抖定时器里就是未处理 rejection → 进程退出
-        const s = info ?? await stat(path).catch(unreadable);
+        const s = info ?? await fileStat(path).catch(unreadable);
         if (!s) continue;
         files++;
         this.progress++;

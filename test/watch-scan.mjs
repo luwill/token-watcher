@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { mock } from 'node:test';
 import { SOURCES } from '../src/config.js';
 import { Scanner } from '../src/scanner.js';
+import { preciseStat, saveCursorAnchor, scanCursor } from '../src/scanCursor.js';
 import { Store } from '../src/store.js';
 
 const message = id => JSON.stringify({ type: 'assistant', timestamp: '2026-09-10T00:00:00Z', message: {
@@ -44,6 +45,16 @@ export async function testWatchScan(ok) {
       source('zcode', join(root, 'db.sqlite')));
     const first = await scan({ quiet: true, changes: new Set([a]) });
     ok('启动扫描不缩小范围', first.files === 3 && first.inserted === 2);
+    const largeId = 2n ** 55n;
+    const exact = ino => preciseStat(a, async (_, opts) => ({
+      dev: 1n, ino, size: 42n, mtimeNs: 1234567n, ctimeNs: 2234567n, isFile: () => opts.bigint,
+    }));
+    const large = await exact(largeId), saved = { state: { _v: SOURCES[0].version }, newOffset: 0 };
+    await saveCursorAnchor(SOURCES[0], a, large, saved);
+    const prev = { state_json: JSON.stringify(saved.state), size: 42, mtime_ms: large.mtimeMs };
+    ok('超出安全整数的相邻文件编号仍能识别替换', large.isFile() && large.size === 42 &&
+      saved.state._cursor.file === '1:' + largeId && !(await scanCursor(SOURCES[0], prev, a, large)) &&
+      (await scanCursor(SOURCES[0], prev, a, await exact(largeId + 1n)))?.rewritten);
     scanner.startWatching();
     const claude = listeners.get(projects), codex = listeners.get(sessions), sqlite = listeners.get(root);
     const changeA = () => claude('change', join('sub', 'a.jsonl'));
