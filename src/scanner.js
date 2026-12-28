@@ -1,10 +1,10 @@
 import { stat } from 'node:fs/promises';
 import { watch as watchCb, existsSync, statSync } from 'node:fs';
-import { basename, dirname } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { EventEmitter } from 'node:events';
-import { scanCursor, saveCursorAnchor } from './scanCursor.js';
+import { preciseStat, scanCursor, saveCursorAnchor } from './scanCursor.js';
 import { sourceDevice } from './devices.js';
-import { collectSource, scanSources, enumerate, liveRootsOf, isUnderRoot } from './scanSources.js';
+import { changedFiles, collectSource, scanSources, enumerate, liveRootsOf, isUnderRoot } from './scanSources.js';
 
 export { isUnderRoot };
 
@@ -43,24 +43,28 @@ export class Scanner extends EventEmitter {
     this._debounceTimer = null;
     this._intervalTimer = null;
     this._codexBackfilled = false; // 本实例是否已做过一次全量 Codex 模型补全
-    this._rescan = false;  // 扫描进行中又有扫描请求：本轮结束后补一轮
+    this._pending = new Set(); // 去重的变更路径；null 表示下一轮必须全扫
     this._stopped = false;
   }
 
-  /** 全量增量扫描：游标未变的文件直接跳过。 */
-  async scanAll({ quiet = false } = {}) {
+  /** 启动、定时和手动扫描完整枚举；只有监听的明确变更可以缩小范围。 */
+  async scanAll({ quiet = false, changes } = {}) {
     if (this.scanning) {
       // 本轮可能已经走过了刚变化的文件：直接丢掉的话，这次改动要等 60s 兜底扫描才入库
-      this._rescan = true;
+      this._scheduleScan();
       return { skippedConcurrent: true };
     }
     this.scanning = true;
     const t0 = Date.now();
     const stats = {};
-    let files = 0, inserted = 0, changed = false, codexTouched = false, settleAt = 0;
+    let targets, files = 0, inserted = 0, changed = false, codexTouched = false, settleAt = 0;
+    let backfill = !this._codexBackfilled;
 
     try {
-    for (const src of scanSources()) {
+    const sources = [...scanSources()];
+    if (changes?.size && Object.keys(this.stats).length) targets = await changedFiles(sources, this.store, changes);
+    for (const src of sources) {
+      if (targets && !targets.has(src)) continue;
       // 同一工具的私有目录和网关日志共用本轮计数。
       const st = stats[src.tool] ??= { parse_errors: 0, read_errors: 0, last_error: null, last_scan_ms: Date.now() };
       if (src.kind === 'poller') continue;
@@ -73,14 +77,16 @@ export class Scanner extends EventEmitter {
       };
       const unreadable = err => fail('read_errors', '暂时无法读取' + errorCode(err));
       const before = st.read_errors;
-      const liveRoots = await liveRootsOf(src, st, unreadable);
-      if (src.localOnly && !liveRoots.size) continue;
+      const liveRoots = targets ? null : await liveRootsOf(src, st, unreadable);
+      if (src.localOnly && !liveRoots?.size) continue;
       const store = src.localOnly ? this.store.openLocalUsage() : this.store;
       const seen = new Set();
-      for await (const [path, sessionKey, info] of enumerate(src, liveRoots, unreadable)) {
+      const fileStat = process.platform === 'win32' && src.kind === 'jsonl' ? preciseStat : stat;
+      const entries = targets ? targets.get(src) : enumerate(src, liveRoots, unreadable);
+      for await (const [path, sessionKey, info, checkedCursor] of entries) {
         // 枚举与 stat 之间文件可能已被删除（Claude 会话清理 / Codex 归档搬移是常态）：
         // stat 抛 ENOENT 会让整轮扫描 reject，在防抖定时器里就是未处理 rejection → 进程退出
-        const s = info ?? await stat(path).catch(unreadable);
+        const s = info ?? await fileStat(path).catch(unreadable);
         if (!s) continue;
         files++;
         this.progress++;
@@ -88,19 +94,24 @@ export class Scanner extends EventEmitter {
         const fileId = sessionKey || (src.collector === 'codex'
           ? basename(path).replace(/\.jsonl(?:\.(?:zst|zstd))?$/i, '')
           : basename(path, '.jsonl'));
-        const row = store.getFile(path);
+        const row = checkedCursor ? null : store.getFile(path);
         // 先在事务外解析（含 await 读文件），写入只记下；事务里同步回放。
         // 事务若跨 await，同一连接上轮询器的写入会落进来、随解析失败一起被回滚。
         let r, staged;
         try {
-          const cursor = await scanCursor(src, row, path, s);
+          const cursor = checkedCursor ?? await scanCursor(src, row, path, s);
           if (!cursor) continue;
-          if (src.collector === 'codex') codexTouched = true;
+          // 采集器原地更新游标，事先取出模型和父链。
+          const model = cursor.state?.model, parent = cursor.state?.parent;
           staged = store.stageWrites({ device: sourceDevice(path) });
           r = await collectSource(src.collector, staged.store, {
             tool: src.tool, path, fileId, ...cursor, version: src.version,
             now: this.now(),
           });
+          if (src.collector === 'codex') {
+            codexTouched = true;
+            backfill ||= !targets || !model || model !== r.state.model || parent !== r.state.parent;
+          }
           // 读取跳过不能提交暂存操作，更不能确认新采集版本或前移文件游标。
           if (r.skip) {
             fail('read_errors', `SQLite 暂时无法读取（${r.reason}）`);
@@ -135,34 +146,35 @@ export class Scanner extends EventEmitter {
         }
       }
       // 枚举或读取不完整时，不可把未见文件视作已删除。明确缺失的单文件网关日志仍清游标。
-      if (st.read_errors === before) {
+      if (targets) {
+        if (st.read_errors || st.parse_errors) this._scheduleScan();
+      } else if (st.read_errors === before) {
         this._pruneMissingFiles(src.tool, seen, src.journal ? src.roots : [...liveRoots.keys()], store.db);
       }
     }
     } finally {
       // 必须无条件复位：留在 true 会让之后每一轮扫描都被"并发中"挡掉，面板从此停更
       this.scanning = false;
-      if (this._rescan) {
-        this._rescan = false;
-        this._scheduleScan(); // 走防抖：持续写入时不会变成背靠背的连续扫描
-      }
+      if (this._pending === null || this._pending.size) this._armScan();
     }
-    this._armSettle(settleAt);
-    // 模型只会在 Codex 文件被重新解析后变得可知（自身记录或父会话）；没有 Codex 文件变化的轮次
-    // 无事可补。每个实例首轮仍全量跑一次，兜住旧库与上次中断留下的空模型。
-    if (codexTouched || !this._codexBackfilled) {
+    if (!targets) this._armSettle(settleAt);
+    // 首轮、常规重读、模型或父链变化照常回填。已知模型的局部追加仅在部分索引确认
+    // 没有待补的 Codex 事件时跳过，避免每次写入都反序列化所有历史会话。
+    if (backfill || (codexTouched && this.store.db.prepare(
+      "SELECT 1 FROM events INDEXED BY idx_events_model_null WHERE tool = 'codex' AND model IS NULL LIMIT 1").get())) {
       this._inheritCodexModels();
       this._codexBackfilled = true;
     }
     if (!quiet) {
       this.log(`scan: ${files} files, +${inserted} events in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
     }
-    const healthChanged = Object.entries(stats).some(([tool, next]) => {
+    // 局部成功不能清除其他文件的错误或根目录状态。局部失败已安排完整核对。
+    const healthChanged = !targets && Object.entries(stats).some(([tool, next]) => {
       const prev = this.stats[tool];
       return prev && ['parse_errors', 'read_errors', 'roots_found', 'roots_missing', 'last_error']
         .some(key => next[key] !== prev[key]);
     });
-    this.stats = stats;
+    if (!targets) this.stats = stats;
     if (inserted > 0 || changed) this.emit('update');
     else if (healthChanged) this.emit('health');
     return { files, inserted };
@@ -278,7 +290,7 @@ export class Scanner extends EventEmitter {
           ? (s) => s.toLowerCase()
           : (s) => s;
         const rootMatch = fold(rootBase);
-        const onChange = (_event, filename) => {
+        const onChange = (event, filename) => {
           const raw = filename ? String(filename) : '';
           if ((src.kind === 'sqlite' || fileRoot) && raw) {
             // 单文件与单库监听只接受 watchDir 直接子项，排除子目录内的同名文件；目录型源不受此分支限制。
@@ -291,7 +303,11 @@ export class Scanner extends EventEmitter {
               return;
             }
           }
-          this._scheduleScan();
+          // macOS 也会把普通追加通知为 rename，仍须通过断点校验才能按追加处理。
+          const possibleAppend = event === 'change' || (process.platform === 'darwin' && event === 'rename');
+          const precise = possibleAppend && src.kind === 'jsonl' && !fileRoot &&
+            raw && !isAbsolute(raw) && !raw.split(/[\\/]/).includes('..');
+          this._scheduleScan(precise ? join(root, raw) : null);
         };
         let watcher;
         try { watcher = this._watch(watchDir, { recursive }, onChange); }
@@ -304,21 +320,33 @@ export class Scanner extends EventEmitter {
       }
     }
     this._intervalTimer = setInterval(() => this._scheduleScan(), 60_000);
-    this._intervalTimer.unref();
+    this._intervalTimer.unref?.();
   }
 
-  _scheduleScan() {
-    if (this._stopped || this._debounceTimer) return;
+  _scheduleScan(file = null) {
+    if (this._stopped) return;
+    if (file && this._pending) this._pending.add(file);
+    // 大批搬迁不无限积压路径；周期扫描和无文件名事件优先于局部扫描。
+    if (!file || this._pending?.size > 256) this._pending = null;
+    this._armScan();
+  }
+
+  _armScan() {
+    if (this._stopped || this._debounceTimer || this.scanning) return;
     this._debounceTimer = setTimeout(() => {
       this._debounceTimer = null;
+      if (this.scanning) return; // 当前轮 finally 会重新设定防抖，不能丢掉本批路径。
+      const changes = this._pending;
+      this._pending = new Set();
       // 定时器回调里的 rejection 无人接手 = 未处理 rejection = 进程退出，必须就地收敛
-      this.scanAll({ quiet: true }).catch(err => this.log('扫描失败' + errorCode(err)));
+      this.scanAll({ quiet: true, changes }).catch(err => this.log('扫描失败' + errorCode(err)));
     }, 800);
     this._debounceTimer.unref?.();
   }
 
   stop() {
     this._stopped = true;
+    this._pending = new Set();
     for (const w of this._watchers) w.close();
     if (this._intervalTimer) clearInterval(this._intervalTimer);
     clearTimeout(this._settleTimer);

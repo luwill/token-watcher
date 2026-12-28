@@ -95,6 +95,22 @@ export async function testIdleScan(ok) {
       await fresh.scanner.scanAll({ quiet: true });
       assert.equal(fresh.runs(), 1);
     });
+
+    await check('targeted Codex appends skip backfill only with a stable model and no missing events', async () => {
+      const append = async (...rows) => {
+        appendFileSync(parentPath, lines(...rows));
+        assert.deepEqual(await scanner.scanAll({ quiet: true, changes: new Set([parentPath]) }),
+          { files: 1, inserted: 1 });
+      };
+      await append(token(40, 3));
+      assert.equal(runs(), 2);
+      store.db.exec("UPDATE events SET model = NULL WHERE tool = 'codex'");
+      await append(token(50, 4));
+      assert.equal(runs(), 3);
+      assert.equal(nullModels(), 0);
+      await append(model(60).replace('gpt-5.5', 'gpt-5.4'), token(70, 5));
+      assert.equal(runs(), 4);
+    });
   } finally {
     store.close();
     SOURCES.forEach((s, i) => { s.roots = originalRoots[i]; });
