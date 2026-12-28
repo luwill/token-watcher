@@ -8,6 +8,7 @@ import { MAX_DURATION_MS } from '../speed.js';
 const MAX_PENDING_REQUESTS = 200;
 /** api-request 行带完整请求参数（可达数 MB），只在行首这一段里取 id 与时间，不整行 JSON.parse */
 const API_REQUEST_HEAD = 1024;
+const USAGE_MARKER = '"usage"';
 
 // 1h 是 cache_creation_input_tokens 的子集，拆价时才从总写入量中扣除。
 export function cacheWrite1h(usage) {
@@ -48,7 +49,7 @@ export async function collectClaudeFile(store, { tool, path, fileId, offset, sta
     const started = apiRequestStart(line);
     if (started) { reqs.set(started[0], started[1]); latest = Math.max(latest, started[1]); return; }
     // 廉价预过滤：绝大多数行不含 usage（~800MB 总量下避免无谓 JSON.parse）
-    if (!line.includes('"usage"') || !/"type"\s*:\s*"assistant"/.test(line)) return;
+    if (!line.includes(USAGE_MARKER) || !/"type"\s*:\s*"assistant"/.test(line)) return;
     let rec;
     try { rec = JSON.parse(line); } catch { return; }
     const msg = rec?.message;
@@ -123,7 +124,7 @@ export async function collectClaudeFile(store, { tool, path, fileId, offset, sta
         });
       }
     }
-  });
+  }, { headChars: API_REQUEST_HEAD, markers: [USAGE_MARKER] });
 
   // 一次请求的回复分多行落盘，配上了也不能当场删；改在收尾时只留「离最新一行不到最长耗时」的请求，
   // 更早的已不可能再配对。再按条数封顶（Map 按插入顺序，删最早的），避免每个 transcript 的游标状态膨胀。

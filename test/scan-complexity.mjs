@@ -3,6 +3,8 @@ import { mkdtempSync, writeFileSync, appendFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/store.js';
+import { collectCodexFile } from '../src/collectors/codex.js';
+import { collectClaudeFile } from '../src/collectors/claude.js';
 import { readLinesFrom } from '../src/collectors/lines.js';
 
 /**
@@ -67,6 +69,54 @@ export async function testScanComplexity(ok) {
       assert.deepEqual(lines, [7, big.length + 10, 7]);
       assert.ok(calls <= 2, `Buffer.concat called ${calls} times`);
       assert.equal(result.newOffset, 7 + 1 + big.length + 10 + 1 + 7 + 1);
+    });
+
+    await check('long-line hints: decode only the prefix unless a marker occurs, even across chunks', async () => {
+      const file = join(root, 'long-hints.jsonl');
+      const head = '开头🌙';
+      const big = head + 'x'.repeat(2 * 1024 * 1024 - Buffer.byteLength(head) - 3);
+      const marked = big + '"usage":{}';
+      writeFileSync(file, marked + '\n' + big + '\n\n' + marked);
+      const seen = [];
+      const hint = { markers: ['"usage"'], headChars: head.length };
+      const { newOffset } = await readLinesFrom(file, 0, (s, end) => seen.push([s.length, s.slice(0, head.length), end]), hint);
+      const first = Buffer.byteLength(marked) + 1, second = first + Buffer.byteLength(big) + 1;
+      assert.deepEqual(seen, [[marked.length, head, first], [head.length, head, second], [0, '', second + 1]]);
+      assert.equal(newOffset, second + 1);
+      appendFileSync(file, '\n');
+      const again = await readLinesFrom(file, newOffset, line => assert.ok(line === marked), hint);
+      assert.equal(again.newOffset, second + 1 + first);
+    });
+
+    await check('long Codex lines: preserve timing, adjacent record state, compaction and late model tags', async () => {
+      const path = join(root, 'big-codex.jsonl'), pad = 'x'.repeat(2 ** 20);
+      const stamp = '2026-03-14T05:00:00Z';
+      const scan = async (row, state = { record: { compacted: false } }) => {
+        writeFileSync(path, JSON.stringify(row) + '\n');
+        return (await collectCodexFile({}, { path, offset: 0, state, version: 8 })).state;
+      };
+      const trigger = await scan({ timestamp: stamp, type: 'response_item', payload: { type: 'function_call_output', output: pad } });
+      assert.equal(trigger.reqStart, Date.parse(stamp));
+      assert.equal(trigger.record, null);
+      const compacted = await scan({ pad, type: 'compacted' });
+      assert.equal(compacted.record.compacted, true);
+      const context = await scan({ pad, type: 'turn_context', payload: { model: 'test-model' } });
+      assert.equal(context.model, 'test-model');
+      assert.equal(context.record, null);
+    });
+
+    await check('long Claude lines: match request start in prefix and usage after large content', async () => {
+      const path = join(root, 'big-claude.jsonl'), pad = 'x'.repeat(2 ** 20);
+      const timestamp = '2026-03-14T05:00:00Z';
+      const request = { type: 'api-request', id: 'r', timestamp, pad };
+      const reply = { type: 'assistant', timestamp, message: { id: 'm', model: 'test-model', pad,
+        usage: { input_tokens: 42, output_tokens: 5 } } };
+      writeFileSync(path, JSON.stringify(request) + '\n' + JSON.stringify(reply) + '\n');
+      const rows = [];
+      const result = await collectClaudeFile({ upsertClaudeEvent: e => rows.push(e) },
+        { path, offset: 0, tool: 'claude-code', fileId: 'test' });
+      assert.equal(result.state.reqs.r, Date.parse(timestamp));
+      assert.deepEqual(rows.map(e => e.total_tokens), [47]);
     });
 
     await check('readLinesFrom: multibyte chars split across chunks, trailing partial line not consumed', async () => {
