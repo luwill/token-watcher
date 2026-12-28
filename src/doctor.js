@@ -10,6 +10,7 @@ import { zcodeQuotaTargets } from './zcodeQuota.js';
 import { readClaudeOauthToken } from './claudeUsage.js';
 import { getLeaderboardState } from './leaderboard.js';
 import { deviceDb } from './devices.js';
+import { loadQuotaPolling } from './quotaPolling.js';
 
 /**
  * token-watcher doctor：把面板上的健康自检带到终端，外加环境与库体检。
@@ -114,8 +115,13 @@ export async function runDoctor(store, scannerStats, { log = console.log } = {})
   log('凭证（只探测存在性，不显示内容）');
   const envPath = join(homedir(), '.ccmr', '.env');
   log(`  ${existsSync(envPath) ? '✓' : '·'} ${envPath}${existsSync(envPath) ? '' : '（无 → 余额轮询跳过，不影响其他功能）'}`);
-  const claudeTok = await readClaudeOauthToken().catch(() => null);
-  log(`  ${claudeTok ? '✓' : '·'} Claude Code OAuth 凭证${claudeTok ? '（官方配额轮询可用）' : '（无 → 面板用 5h 窗口推算兜底）'}`);
+  const quotaPolling = loadQuotaPolling();
+  if (quotaPolling.config_error) log(`  ⚠ ${quotaPolling.config_error}`);
+  else if (!quotaPolling.config['claude-code']) log('  · Claude 官方额度查询已关闭（跳过凭证探测）');
+  else {
+    const claudeTok = await readClaudeOauthToken().catch(() => null);
+    log(`  ${claudeTok ? '✓' : '·'} Claude Code OAuth 凭证${claudeTok ? '（官方配额轮询可用）' : '（无 → 面板用 5h 窗口推算兜底）'}`);
+  }
   const zcodeTargets = await zcodeQuotaTargets().catch(() => []);
   log(`  ${zcodeTargets.length ? '✓' : '·'} ZCode coding-plan API key${zcodeTargets.length ? `（GLM 配额轮询可用，${zcodeTargets.length} 个）` : '（无 → GLM 配额卡跳过，不影响其他功能）'}`);
 

@@ -1032,6 +1032,36 @@ connectSSE();
 setInterval(load, 60_000); // 兜底轮询
 
 
+/* ---------- 官方额度查询 ---------- */
+const quotaSettings = document.getElementById('quota-settings');
+const claudeQuotaCheckbox = document.getElementById('claude-quota-enabled');
+const quotaMessage = document.getElementById('quota-settings-message');
+let quotaBusy = false;
+async function syncQuotaSetting(save) {
+  if (quotaBusy) return;
+  quotaBusy = true;
+  claudeQuotaCheckbox.disabled = true;
+  quotaMessage.textContent = save ? '正在保存…' : '正在读取设置…';
+  try {
+    const res = await fetch('/api/quota-polling', save ? {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ 'claude-code': claudeQuotaCheckbox.checked }),
+    } : {});
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const { config, config_error } = await res.json();
+    claudeQuotaCheckbox.checked = config['claude-code'];
+    claudeQuotaCheckbox.disabled = false;
+    quotaMessage.textContent = config_error || (save ? '已保存' : '');
+    if (save) load();
+  } catch (err) {
+    // 连接中断时，服务端可能已经写入。重新读取前不把本地选择当成已保存。
+    if (save) claudeQuotaCheckbox.checked = !claudeQuotaCheckbox.checked;
+    quotaMessage.textContent = `${save ? '保存' : '读取'}失败（${err.message}），请重新展开核对设置。`;
+  } finally { quotaBusy = false; }
+}
+quotaSettings.addEventListener('toggle', () => { if (quotaSettings.open) syncQuotaSetting(false); });
+claudeQuotaCheckbox.addEventListener('change', () => syncQuotaSetting(true));
+
 /* ---------- 告警：服务端结果 + 完整配置编辑 ---------- */
 let alertConfig = null;
 let alertDefaults = null;

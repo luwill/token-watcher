@@ -260,6 +260,20 @@ read from local logs only), leaderboard aggregate report (hourly, **opt-in
 only**), and public leaderboard reads when viewing the dashboard.
 Set `TOKENMETER_OFFLINE=1` to skip all of them.
 
+### Turn off Claude quota polling
+
+If you already check Claude quota elsewhere, open **额度查询** in the dashboard
+and turn off **Claude 官方额度查询**. Polling is on by default. Once saved,
+the change takes effect immediately on the machine running Token Watcher
+and survives restarts. The poller skips credential lookup and requests to
+`/api/oauth/usage`. The dashboard can still estimate the five-hour window
+from local logs. Other providers, pricing and exchange rates keep their
+existing settings.
+
+To opt out before the first launch, create `~/.tokenmeter/quota-polling.json`
+with `{"claude-code": false}`. If the file is unreadable or invalid, Claude
+polling stays off until you fix the file or save a valid setting.
+
 ## Requirements
 
 **Node ≥ 22.13** (`node:sqlite`). macOS fully supported (menu bar + launchd);
